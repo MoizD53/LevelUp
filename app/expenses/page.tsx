@@ -3,7 +3,7 @@
 import { useState, useEffect, useMemo } from "react";
 import Link from "next/link";
 import {
-  Receipt,
+  ReceiptIndianRupee,
   Plus,
   Search,
   Filter,
@@ -14,7 +14,7 @@ import {
   Building,
   UserCheck,
   TrendingDown,
-  DollarSign,
+  IndianRupee,
   AlertCircle,
   CheckCircle2,
   X,
@@ -550,7 +550,7 @@ export default function ExpensesPage() {
               {filteredExpenses.length === 0 ? (
                 <tr>
                   <td colSpan={6} style={{ padding: "48px 16px", textAlign: "center", color: "var(--text-muted)" }}>
-                    <Receipt size={28} style={{ margin: "0 auto 8px", opacity: 0.3 }} />
+                    <ReceiptIndianRupee size={28} style={{ margin: "0 auto 8px", opacity: 0.3 }} />
                     <div style={{ fontWeight: 600, color: "var(--text-secondary)", fontSize: 13 }}>No expense records found</div>
                     <div style={{ fontSize: 11.5, marginTop: 4 }}>
                       Record club operational expenditures, salaries, bills, or repairs to maintain the daily net ledger.

@@ -5,7 +5,7 @@ import {
   X,
   Search,
   Phone,
-  DollarSign,
+  IndianRupee,
   Clock,
   CheckCircle2,
   AlertCircle,
@@ -351,7 +351,7 @@ export function UdharListModal({ isOpen, onClose, onSettled }: UdharListModalPro
                         background: "linear-gradient(180deg, #00C78A 0%, #009E6D 100%)",
                       }}
                     >
-                      <DollarSign size={12} />
+                      <IndianRupee size={12} />
                       <span>Settle Udhar</span>
                     </button>
                   </div>

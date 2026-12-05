@@ -8,7 +8,7 @@ import {
   RefreshCw,
   AlertCircle,
   TrendingUp,
-  Receipt,
+  ReceiptIndianRupee,
   CreditCard,
   Layers,
 } from "lucide-react";
@@ -693,7 +693,7 @@ export default function ReportsPage() {
                 color: activeLedgerTab === "expenses" ? "var(--amber)" : "var(--text-secondary)",
               }}
             >
-              <Receipt size={13} />
+              <ReceiptIndianRupee size={13} />
               <span>Expenses Included ({expenses.length})</span>
             </button>
           </div>

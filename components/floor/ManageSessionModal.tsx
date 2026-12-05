@@ -21,10 +21,10 @@ import {
   Plus,
   Minus,
   CheckCircle2,
-  DollarSign,
+  IndianRupee,
   CreditCard,
   Banknote,
-  Receipt,
+  ReceiptIndianRupee,
   ShoppingBag,
   ArrowRight,
   X,
@@ -483,7 +483,7 @@ export function ManageSessionModal({
                   gap: 6,
                 }}
               >
-                <Receipt size={13} />
+                <ReceiptIndianRupee size={13} />
                 <span>Collect Payment</span>
               </button>
             </div>
@@ -656,7 +656,7 @@ export function ManageSessionModal({
               gap: 5,
             }}
           >
-            <Receipt size={12} />
+            <ReceiptIndianRupee size={12} />
             <span>Collect Payment</span>
           </button>
         </div>

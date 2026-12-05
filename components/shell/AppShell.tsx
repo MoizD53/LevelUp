@@ -15,8 +15,8 @@ import {
   ChevronRight,
   LogOut,
   RefreshCw,
-  Receipt,
-  DollarSign,
+  ReceiptIndianRupee,
+  IndianRupee,
   UserCheck,
   Clock,
   CreditCard,
@@ -38,9 +38,9 @@ const NotificationListener = dynamic(
 const ownerNav = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
   { href: "/tables", label: "Live Tables", icon: CircleDot },
-  { href: "/pricing", label: "Table Pricing", icon: DollarSign },
+  { href: "/pricing", label: "Table Pricing", icon: IndianRupee },
   { href: "/payments", label: "Payments & Udhar", icon: CreditCard },
-  { href: "/expenses", label: "Expenses", icon: Receipt },
+  { href: "/expenses", label: "Expenses", icon: ReceiptIndianRupee },
   { href: "/reports", label: "Reports", icon: BarChart3 },
   { href: "/staff", label: "Staff", icon: UserCheck },
   { href: "/customers", label: "Customers", icon: Users },
@@ -52,7 +52,7 @@ const managerNav = [
   { href: "/sessions", label: "Sessions", icon: Clock },
   { href: "/customers", label: "Customers", icon: Users },
   { href: "/payments", label: "Payments", icon: CreditCard },
-  { href: "/pricing", label: "Table Pricing", icon: DollarSign },
+  { href: "/pricing", label: "Table Pricing", icon: IndianRupee },
 ];
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -564,7 +564,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               className={`mobile-nav-item ${path === "/pricing" ? "active" : ""}`}
               aria-current={path === "/pricing" ? "page" : undefined}
             >
-              <DollarSign size={20} strokeWidth={path === "/pricing" ? 2.4 : 1.8} />
+              <IndianRupee size={20} strokeWidth={path === "/pricing" ? 2.4 : 1.8} />
               <span className="mobile-nav-label">Rates</span>
             </Link>
             <Link
@@ -572,7 +572,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               className={`mobile-nav-item ${path === "/expenses" ? "active" : ""}`}
               aria-current={path === "/expenses" ? "page" : undefined}
             >
-              <Receipt size={20} strokeWidth={path === "/expenses" ? 2.4 : 1.8} />
+              <ReceiptIndianRupee size={20} strokeWidth={path === "/expenses" ? 2.4 : 1.8} />
               <span className="mobile-nav-label">Expenses</span>
             </Link>
             <button

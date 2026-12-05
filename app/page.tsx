@@ -5,8 +5,8 @@ import Link from "next/link";
 import {
   Users,
   CircleDot,
-  DollarSign,
-  Receipt,
+  IndianRupee,
+  ReceiptIndianRupee,
   TrendingUp,
   Clock,
   Search,
@@ -357,7 +357,7 @@ export default function DashboardPage() {
 
           <Link href="/expenses">
             <button className="btn" style={{ height: 32, fontSize: 12, gap: 5 }}>
-              <Receipt size={13} />
+              <ReceiptIndianRupee size={13} />
               <span>Expenses</span>
             </button>
           </Link>
@@ -400,7 +400,7 @@ export default function DashboardPage() {
         <div className="glass-card" style={{ padding: "18px 20px" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
             <span className="eyebrow">Today's Collection</span>
-            <DollarSign size={16} style={{ color: "var(--text-secondary)" }} />
+            <IndianRupee size={16} style={{ color: "var(--text-secondary)" }} />
           </div>
           <div style={{ fontSize: 26, fontWeight: 700, color: "var(--text-primary)", fontFamily: "var(--font-mono)", marginTop: 6 }}>
             ₹{kpis.todayCollection.toLocaleString("en-IN")}
@@ -450,7 +450,7 @@ export default function DashboardPage() {
         <div className="glass-card" style={{ padding: "18px 20px" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
             <span className="eyebrow">Today's Expenses</span>
-            <Receipt size={16} style={{ color: "var(--amber)" }} />
+            <ReceiptIndianRupee size={16} style={{ color: "var(--amber)" }} />
           </div>
           <div style={{ fontSize: 26, fontWeight: 700, color: "var(--text-primary)", fontFamily: "var(--font-mono)", marginTop: 6 }}>
             ₹{kpis.todayExpenses.toLocaleString("en-IN")}
