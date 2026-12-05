@@ -140,8 +140,9 @@ export default function CustomersPage() {
 
       existing.matchCount += 1;
       existing.totalSpent += s.amount || 0;
-      if (!s.paid && s.amount > 0) {
-        existing.pendingUdhar += s.udhar_amount || s.amount;
+      if (s.status === "completed" && !s.paid && s.amount > 0) {
+        const alreadyPaid = (s.cash_paid || 0) + (s.upi_paid || 0);
+        existing.pendingUdhar += s.udhar_amount != null && s.udhar_amount > 0 ? s.udhar_amount : Math.max(0, s.amount - alreadyPaid);
       }
       if (!existing.phone && s.phone) {
         existing.phone = s.phone;

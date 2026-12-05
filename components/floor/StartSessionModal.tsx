@@ -64,12 +64,14 @@ export function StartSessionModal({
   useEffect(() => {
     if (pricingList && pricingList.length > 0) {
       setLivePricing(pricingList);
-    } else {
+    }
+    // Always fetch latest saved rates directly from Turso when modal opens / table changes
+    if (table?.id) {
       getTablePricing().then((data) => {
         if (data && data.length > 0) setLivePricing(data);
       });
     }
-  }, [pricingList]);
+  }, [pricingList, table?.id]);
 
   if (!table) return null;
 
@@ -417,7 +419,7 @@ export function StartSessionModal({
                         {isSel && <CheckCircle2 size={14} color="#A855F7" />}
                       </div>
                       <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-                        ₹{stdRates.rate_30m}/30m · ₹{stdRates.rate_60m}/1h
+                        ₹{stdRates.rate_30m}/{stdRates.slot1_mins || 30}m · ₹{stdRates.rate_60m}/{stdRates.slot2_mins || 60}m
                       </div>
                     </button>
                   );
@@ -453,7 +455,7 @@ export function StartSessionModal({
                         {isSel && <CheckCircle2 size={14} color="var(--accent-primary)" />}
                       </div>
                       <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-                        ₹{rdRates.rate_30m}/30m · ₹{rdRates.rate_60m}/1h
+                        ₹{rdRates.rate_30m}/{rdRates.slot1_mins || 30}m · ₹{rdRates.rate_60m}/{rdRates.slot2_mins || 60}m
                       </div>
                     </button>
                   );
@@ -489,7 +491,7 @@ export function StartSessionModal({
                         {isSel && <CheckCircle2 size={14} color="#60A5FA" />}
                       </div>
                       <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-                        ₹{shuffleRates.rate_30m}/30m · ₹{shuffleRates.rate_60m}/1h
+                        ₹{shuffleRates.rate_30m}/{shuffleRates.slot1_mins || 30}m · ₹{shuffleRates.rate_60m}/{shuffleRates.slot2_mins || 60}m
                       </div>
                     </button>
                   );

@@ -92,7 +92,11 @@ export default function DashboardPage() {
 
   // Modal States
   const [startModalTable, setStartModalTable] = useState<ClubTable | null>(null);
-  const [manageModalTable, setManageModalTable] = useState<ClubTable | null>(null);
+  const [manageModalTableId, setManageModalTableId] = useState<string | null>(null);
+  const manageModalTable = useMemo(
+    () => (manageModalTableId ? tables.find((t) => t.id === manageModalTableId) || null : null),
+    [tables, manageModalTableId]
+  );
   const [udharModalOpen, setUdharModalOpen] = useState(false);
   const [pricingList, setPricingList] = useState<TablePricing[]>([]);
   const [detailModalSession, setDetailModalSession] = useState<SessionRow | null>(null);
@@ -871,9 +875,8 @@ export default function DashboardPage() {
         <ManageSessionModal
           table={manageModalTable}
           pricingList={pricingList}
-          onClose={() => setManageModalTable(null)}
+          onClose={() => setManageModalTableId(null)}
           onSessionUpdated={() => {
-            setManageModalTable(null);
             loadDashboardData();
           }}
         />

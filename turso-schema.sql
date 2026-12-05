@@ -110,8 +110,35 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at TEXT DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS club_settings (
+  id TEXT PRIMARY KEY,
+  opening_time TEXT NOT NULL DEFAULT '10:00',
+  closing_time TEXT NOT NULL DEFAULT '02:00',
+  allow_overnight INTEGER NOT NULL DEFAULT 1,
+  timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+  updated_by TEXT DEFAULT 'owner',
+  updated_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS payment_transactions (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  transaction_type TEXT NOT NULL CHECK (transaction_type IN ('advance', 'settlement', 'udhar_collection', 'cafe', 'refund', 'void')),
+  amount REAL NOT NULL,
+  cash_amount REAL NOT NULL DEFAULT 0,
+  upi_amount REAL NOT NULL DEFAULT 0,
+  payment_method TEXT NOT NULL,
+  upi_reference TEXT,
+  notes TEXT,
+  recorded_by TEXT DEFAULT 'manager',
+  recorded_at TEXT NOT NULL,
+  created_at TEXT DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_table_id ON sessions(table_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_created_by ON sessions(created_by);
 CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
 CREATE INDEX IF NOT EXISTS idx_expenses_category ON expenses(category);
+CREATE INDEX IF NOT EXISTS idx_payment_tx_session ON payment_transactions(session_id);
+CREATE INDEX IF NOT EXISTS idx_payment_tx_recorded_at ON payment_transactions(recorded_at);

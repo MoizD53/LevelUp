@@ -13,12 +13,23 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useAuth } from "@/lib/auth/AuthContext";
-import { getLiveSessions, collectFloorPayment } from "@/lib/turso/service";
+import {
+  getLiveSessions,
+  settleSessionPayment,
+  refundSessionPayment,
+  getBusinessKPIs,
+  getUdharDebtors,
+} from "@/lib/turso/service";
+import { formatClubDateTime } from "@/lib/timezone";
 import type { SessionRow } from "@/lib/types";
 
 export default function PaymentsPage() {
-  const { user } = useAuth();
+  const { user, isOwner } = useAuth();
   const [sessions, setSessions] = useState<SessionRow[]>([]);
+  const [todayCollectedTotal, setTodayCollectedTotal] = useState(0);
+  const [todayCashTotal, setTodayCashTotal] = useState(0);
+  const [todayDigitalTotal, setTodayDigitalTotal] = useState(0);
+  const [totalPendingUdhar, setTotalPendingUdhar] = useState(0);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [tabFilter, setTabFilter] = useState<"all" | "udhar" | "settled">("all");
@@ -26,13 +37,27 @@ export default function PaymentsPage() {
   const [settleMethod, setSettleMethod] = useState<"cash" | "upi">("cash");
   const [settleAmount, setSettleAmount] = useState<string>("");
   const [settleReference, setSettleReference] = useState("");
+  const [settleError, setSettleError] = useState<string | null>(null);
+  const [refundingSession, setRefundingSession] = useState<SessionRow | null>(null);
+  const [refundAmount, setRefundAmount] = useState<string>("");
+  const [refundMethod, setRefundMethod] = useState<"cash" | "upi">("cash");
+  const [refundReason, setRefundReason] = useState<string>("");
+  const [refundCancel, setRefundCancel] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const loadData = async () => {
     setLoading(true);
     try {
-      const data = await getLiveSessions(100);
+      const [data, kpis, debtors] = await Promise.all([
+        getLiveSessions(500),
+        getBusinessKPIs(),
+        getUdharDebtors(),
+      ]);
       setSessions(data);
+      setTodayCollectedTotal(kpis.todayCollection);
+      setTodayCashTotal(kpis.cashCollection);
+      setTodayDigitalTotal(kpis.digitalCollection);
+      setTotalPendingUdhar(debtors.reduce((sum, d) => sum + d.totalUdhar, 0));
     } catch (err) {
       console.error("Failed to load payments:", err);
     } finally {
@@ -47,42 +72,20 @@ export default function PaymentsPage() {
     return () => window.removeEventListener("levelup_floor_update", handleSync);
   }, []);
 
-  // Summary Metrics
-  const todayStr = new Date().toISOString().slice(0, 10);
-  const todaySessions = sessions.filter((s) => s.started_at.startsWith(todayStr));
-
-  const totalCollected = useMemo(() => {
-    return todaySessions
-      .filter((s) => s.paid)
-      .reduce((sum, s) => sum + (s.amount || 0), 0);
-  }, [todaySessions]);
-
-  const cashCollected = useMemo(() => {
-    return todaySessions.reduce((sum, s) => {
-      if (s.cash_paid != null) return sum + s.cash_paid;
-      return sum + (s.paid && (!s.payment_method || s.payment_method === "cash") ? s.amount : 0);
-    }, 0);
-  }, [todaySessions]);
-
-  const digitalCollected = useMemo(() => {
-    return todaySessions.reduce((sum, s) => {
-      if (s.upi_paid != null) return sum + s.upi_paid;
-      return sum + (s.paid && s.payment_method === "upi" ? s.amount : 0);
-    }, 0);
-  }, [todaySessions]);
-
-  const pendingUdhar = useMemo(() => {
-    return sessions
-      .filter((s) => !s.paid && s.amount > 0)
-      .reduce((sum, s) => sum + (s.udhar_amount || s.amount), 0);
-  }, [sessions]);
+  const getSessionRemainingDue = (s: SessionRow) => {
+    const alreadyPaid = (s.cash_paid || 0) + (s.upi_paid || 0);
+    if (s.udhar_amount != null && s.udhar_amount > 0) return s.udhar_amount;
+    if (s.paid || s.payment_status === "Paid") return 0;
+    return Math.max(0, (s.amount || 0) - alreadyPaid);
+  };
 
   // Filtered Payments / Udhar list
   const filteredList = useMemo(() => {
     return sessions.filter((s) => {
-      const isUdhar = !s.paid || s.payment_status !== "Paid" || (s.udhar_amount && s.udhar_amount > 0);
+      const rem = getSessionRemainingDue(s);
+      const isUdhar = s.status === "completed" && (!s.paid || s.payment_status !== "Paid" || rem > 0);
       if (tabFilter === "udhar" && !isUdhar) return false;
-      if (tabFilter === "settled" && isUdhar) return false;
+      if (tabFilter === "settled" && !s.paid) return false;
 
       if (search.trim()) {
         const q = search.toLowerCase().trim();
@@ -97,25 +100,60 @@ export default function PaymentsPage() {
 
   const handleSettleSubmit = async () => {
     if (!settlingSession) return;
+    const remDue = getSessionRemainingDue(settlingSession);
+    const amountNum = parseFloat(settleAmount);
+    if (isNaN(amountNum) || amountNum <= 0) {
+      setSettleError("Enter a valid collection amount greater than ₹0.");
+      return;
+    }
+    if (amountNum > remDue) {
+      setSettleError(`Amount (₹${amountNum}) cannot exceed remaining Udhar balance (₹${remDue}).`);
+      return;
+    }
     setIsSubmitting(true);
-    const amountNum = parseFloat(settleAmount) || settlingSession.amount;
+    setSettleError(null);
 
-    await collectFloorPayment({
-      tableId: settlingSession.table_id || settlingSession.table,
+    const res = await settleSessionPayment({
       sessionId: settlingSession.id,
-      finalTotal: amountNum,
       cashReceived: settleMethod === "cash" ? amountNum : 0,
       upiReceived: settleMethod === "upi" ? amountNum : 0,
       upiReference: settleMethod === "upi" ? settleReference : undefined,
-      udharAmount: 0,
       managerName: user?.username || "manager",
     });
 
     setIsSubmitting(false);
-    setSettlingSession(null);
-    loadData();
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("levelup_floor_update"));
+    if (res.success) {
+      setSettlingSession(null);
+      loadData();
+    } else {
+      setSettleError(res.error || "Failed to settle balance.");
+    }
+  };
+
+  const handleRefundSubmit = async () => {
+    if (!refundingSession) return;
+    const maxRef = (refundingSession.cash_paid || 0) + (refundingSession.upi_paid || 0);
+    const refNum = parseFloat(refundAmount);
+    if (isNaN(refNum) || refNum <= 0 || refNum > maxRef) {
+      setSettleError(`Refund must be between ₹1 and ₹${maxRef}.`);
+      return;
+    }
+    setIsSubmitting(true);
+    setSettleError(null);
+    const res = await refundSessionPayment({
+      sessionId: refundingSession.id,
+      refundAmount: refNum,
+      paymentMethod: refundMethod,
+      cancelSession: refundCancel,
+      reason: refundReason.trim() || undefined,
+      managerName: user?.username || "owner",
+    });
+    setIsSubmitting(false);
+    if (res.success) {
+      setRefundingSession(null);
+      loadData();
+    } else {
+      setSettleError(res.error || "Failed to process refund.");
     }
   };
 
@@ -142,33 +180,33 @@ export default function PaymentsPage() {
         <div className="glass-card" style={{ padding: "16px 18px" }}>
           <div className="eyebrow" style={{ marginBottom: 4 }}>Today's Total Collected</div>
           <div style={{ fontSize: 24, fontWeight: 700, color: "var(--text-primary)", fontFamily: "var(--font-mono)" }}>
-            ₹{totalCollected.toLocaleString("en-IN")}
+            ₹{todayCollectedTotal.toLocaleString("en-IN")}
           </div>
-          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>Actual money in hand today</div>
+          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>Actual receipts today (IST)</div>
         </div>
 
         <div className="glass-card" style={{ padding: "16px 18px" }}>
           <div className="eyebrow" style={{ marginBottom: 4 }}>Cash Drawer</div>
           <div style={{ fontSize: 24, fontWeight: 700, color: "var(--text-primary)", fontFamily: "var(--font-mono)" }}>
-            ₹{cashCollected.toLocaleString("en-IN")}
+            ₹{todayCashTotal.toLocaleString("en-IN")}
           </div>
-          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>Physical cash collected</div>
+          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>Physical cash collected today</div>
         </div>
 
         <div className="glass-card" style={{ padding: "16px 18px" }}>
           <div className="eyebrow" style={{ marginBottom: 4 }}>UPI / Digital (QR)</div>
           <div style={{ fontSize: 24, fontWeight: 700, color: "var(--accent-primary)", fontFamily: "var(--font-mono)" }}>
-            ₹{digitalCollected.toLocaleString("en-IN")}
+            ₹{todayDigitalTotal.toLocaleString("en-IN")}
           </div>
-          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>Direct bank / UPI transfers</div>
+          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>Direct bank / UPI transfers today</div>
         </div>
 
         <div className="glass-card" style={{ padding: "16px 18px" }}>
           <div className="eyebrow" style={{ color: "var(--amber)", marginBottom: 4 }}>Outstanding Udhar</div>
           <div style={{ fontSize: 24, fontWeight: 700, color: "var(--amber)", fontFamily: "var(--font-mono)" }}>
-            ₹{pendingUdhar.toLocaleString("en-IN")}
+            ₹{totalPendingUdhar.toLocaleString("en-IN")}
           </div>
-          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>Uncollected player balances</div>
+          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>Total uncollected player balances</div>
         </div>
       </div>
 
@@ -289,12 +327,17 @@ export default function PaymentsPage() {
                     {s.table_kind === "Cafe" ? "Counter (Drinks & Cigg)" : s.table} {s.game_type ? `(${s.game_type})` : ""}
                   </td>
                   <td style={{ padding: "12px 16px", fontSize: 12, color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
-                    {new Date(s.started_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                    {formatClubDateTime(s.started_at)}
                   </td>
                   <td style={{ padding: "12px 16px", textAlign: "right" }}>
                     <span style={{ fontSize: 13, fontWeight: 700, fontFamily: "var(--font-mono)", color: "var(--text-primary)" }}>
                       ₹{s.amount}
                     </span>
+                    {getSessionRemainingDue(s) > 0 && (s.cash_paid || 0) + (s.upi_paid || 0) > 0 && (
+                      <div style={{ fontSize: 10.5, color: "var(--amber)", fontFamily: "var(--font-mono)" }}>
+                        Paid ₹{(s.cash_paid || 0) + (s.upi_paid || 0)} · Due ₹{getSessionRemainingDue(s)}
+                      </div>
+                    )}
                   </td>
                   <td style={{ padding: "12px 16px" }}>
                     <span
@@ -308,27 +351,51 @@ export default function PaymentsPage() {
                         border: `1px solid ${s.paid ? "rgba(16, 185, 129, 0.25)" : "rgba(245, 158, 11, 0.25)"}`,
                       }}
                     >
-                      {s.paid ? `Paid (${s.payment_method?.toUpperCase() || "CASH"})` : "Unpaid (Udhar)"}
+                      {s.paid
+                        ? `Paid (${s.payment_method?.toUpperCase() || "CASH"})`
+                        : s.payment_status === "Partially Paid"
+                        ? `Partial (Due ₹${getSessionRemainingDue(s)})`
+                        : s.status === "active"
+                        ? "Active"
+                        : "Unpaid (Udhar)"}
                     </span>
                   </td>
                   <td style={{ padding: "12px 16px", fontSize: 12, color: "var(--text-muted)" }}>
                     {s.created_by || "manager"}
                   </td>
                   <td style={{ padding: "12px 16px", textAlign: "right" }}>
-                    {!s.paid ? (
-                      <button
-                        onClick={() => {
-                          setSettlingSession(s);
-                          setSettleAmount(String(s.amount));
-                        }}
-                        className="btn btn-primary"
-                        style={{ height: 28, fontSize: 11, padding: "0 10px" }}
-                      >
-                        Settle Udhar
-                      </button>
-                    ) : (
-                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>Settled</span>
-                    )}
+                    <div style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                      {!s.paid && s.status === "completed" && getSessionRemainingDue(s) > 0 && (
+                        <button
+                          onClick={() => {
+                            setSettleError(null);
+                            setSettlingSession(s);
+                            setSettleAmount(String(getSessionRemainingDue(s)));
+                          }}
+                          className="btn btn-primary"
+                          style={{ height: 28, fontSize: 11, padding: "0 10px" }}
+                        >
+                          Settle Udhar
+                        </button>
+                      )}
+                      {isOwner && ((s.cash_paid || 0) + (s.upi_paid || 0)) > 0 && (
+                        <button
+                          onClick={() => {
+                            setSettleError(null);
+                            setRefundingSession(s);
+                            setRefundAmount(String((s.cash_paid || 0) + (s.upi_paid || 0)));
+                            setRefundMethod((s.upi_paid || 0) > (s.cash_paid || 0) ? "upi" : "cash");
+                            setRefundReason("");
+                            setRefundCancel(false);
+                          }}
+                          className="btn"
+                          style={{ height: 28, fontSize: 11, padding: "0 8px", color: "var(--danger)", borderColor: "rgba(239, 68, 68, 0.35)" }}
+                        >
+                          Refund
+                        </button>
+                      )}
+                      {s.paid && !isOwner && <span style={{ fontSize: 11, color: "var(--text-muted)" }}>Settled</span>}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -370,9 +437,14 @@ export default function PaymentsPage() {
             <h3 style={{ fontSize: 16, fontWeight: 700, color: "var(--text-primary)", marginBottom: 4 }}>
               Settle Udhar: {settlingSession.player}
             </h3>
-            <p style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 16 }}>
-              {settlingSession.table} · Outstanding Balance: ₹{settlingSession.amount}
+            <p style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 12 }}>
+              {settlingSession.table} · Remaining Due: ₹{getSessionRemainingDue(settlingSession)} (Total Bill: ₹{settlingSession.amount})
             </p>
+            {settleError && (
+              <div style={{ marginBottom: 12, padding: "8px 10px", borderRadius: "var(--r-xs)", background: "rgba(239, 68, 68, 0.12)", color: "var(--danger)", fontSize: 12 }}>
+                {settleError}
+              </div>
+            )}
 
             <div style={{ display: "flex", flexDirection: "column", gap: 12, marginBottom: 18 }}>
               <div>
@@ -471,6 +543,135 @@ export default function PaymentsPage() {
                 style={{ flex: 1, height: 36 }}
               >
                 {isSubmitting ? "Settling..." : "Confirm Collection"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Owner Refund / Cancel Modal */}
+      {refundingSession && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0, 0, 0, 0.75)",
+            backdropFilter: "blur(6px)",
+            zIndex: 99999,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 16,
+          }}
+          onClick={() => setRefundingSession(null)}
+        >
+          <div
+            className="glass-card"
+            style={{
+              width: "100%",
+              maxWidth: 420,
+              background: "var(--bg-surface-raised)",
+              border: "1px solid var(--border-default)",
+              borderRadius: "var(--r-md)",
+              padding: 24,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 style={{ fontSize: 16, fontWeight: 700, color: "var(--text-primary)", marginBottom: 4 }}>
+              Issue Refund: {refundingSession.player}
+            </h3>
+            <p style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 14 }}>
+              {refundingSession.table} · Collected so far: ₹{(refundingSession.cash_paid || 0) + (refundingSession.upi_paid || 0)}
+            </p>
+            {settleError && (
+              <div style={{ marginBottom: 12, padding: "8px 10px", borderRadius: "var(--r-xs)", background: "rgba(239, 68, 68, 0.12)", color: "var(--danger)", fontSize: 12 }}>
+                {settleError}
+              </div>
+            )}
+            <div style={{ display: "flex", flexDirection: "column", gap: 12, marginBottom: 18 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                <button
+                  type="button"
+                  onClick={() => setRefundMethod("cash")}
+                  className="btn"
+                  style={{
+                    height: 36,
+                    border: refundMethod === "cash" ? "1px solid var(--accent-primary)" : "1px solid var(--border-default)",
+                    color: refundMethod === "cash" ? "#fff" : "var(--text-secondary)",
+                  }}
+                >
+                  Refund Cash
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRefundMethod("upi")}
+                  className="btn"
+                  style={{
+                    height: 36,
+                    border: refundMethod === "upi" ? "1px solid var(--accent-primary)" : "1px solid var(--border-default)",
+                    color: refundMethod === "upi" ? "#fff" : "var(--text-secondary)",
+                  }}
+                >
+                  Refund UPI
+                </button>
+              </div>
+              <div>
+                <label style={{ fontSize: 11.5, color: "var(--text-secondary)", display: "block", marginBottom: 4 }}>
+                  Refund Amount (₹)
+                </label>
+                <input
+                  type="number"
+                  value={refundAmount}
+                  onChange={(e) => setRefundAmount(e.target.value)}
+                  style={{
+                    width: "100%",
+                    height: 36,
+                    padding: "0 10px",
+                    background: "var(--bg-surface-inset)",
+                    border: "1px solid var(--border-default)",
+                    borderRadius: "var(--r-xs)",
+                    color: "var(--text-primary)",
+                    fontSize: 13,
+                    fontFamily: "var(--font-mono)",
+                  }}
+                />
+              </div>
+              <div>
+                <label style={{ fontSize: 11.5, color: "var(--text-secondary)", display: "block", marginBottom: 4 }}>
+                  Reason
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. Booking cancelled / customer overpaid"
+                  value={refundReason}
+                  onChange={(e) => setRefundReason(e.target.value)}
+                  style={{
+                    width: "100%",
+                    height: 36,
+                    padding: "0 10px",
+                    background: "var(--bg-surface-inset)",
+                    border: "1px solid var(--border-default)",
+                    borderRadius: "var(--r-xs)",
+                    color: "var(--text-primary)",
+                    fontSize: 12,
+                  }}
+                />
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text-secondary)", cursor: "pointer" }}>
+                <input type="checkbox" checked={refundCancel} onChange={(e) => setRefundCancel(e.target.checked)} />
+                <span>Also cancel / void this booking</span>
+              </label>
+            </div>
+            <div style={{ display: "flex", gap: 10 }}>
+              <button onClick={() => setRefundingSession(null)} className="btn" style={{ flex: 1, height: 36 }}>
+                Cancel
+              </button>
+              <button
+                onClick={handleRefundSubmit}
+                disabled={isSubmitting}
+                className="btn"
+                style={{ flex: 1, height: 36, background: "var(--danger)", borderColor: "var(--danger)", color: "#fff", fontWeight: 700 }}
+              >
+                {isSubmitting ? "Processing..." : "Confirm Refund"}
               </button>
             </div>
           </div>

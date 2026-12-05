@@ -9,6 +9,8 @@ import {
   removeSessionItem,
   getSessionItems,
   collectFloorPayment,
+  recordAdvancePayment,
+  getTablePricing,
 } from "@/lib/turso/service";
 import { useAuth } from "@/lib/auth/AuthContext";
 import {
@@ -73,9 +75,24 @@ export function ManageSessionModal({
   const [discountAmount, setDiscountAmount] = useState<string>("");
   const [discountReason, setDiscountReason] = useState<string>("");
   const [isCollecting, setIsCollecting] = useState(false);
+  const [isRecordingAdvance, setIsRecordingAdvance] = useState(false);
+  const [advanceCash, setAdvanceCash] = useState<string>("");
+  const [advanceUpi, setAdvanceUpi] = useState<string>("");
   const [confirmEarlyEnd, setConfirmEarlyEnd] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [livePricing, setLivePricing] = useState<TablePricing[]>(pricingList);
+
+  useEffect(() => {
+    if (pricingList && pricingList.length > 0) {
+      setLivePricing(pricingList);
+    }
+    if (table?.id) {
+      getTablePricing().then((data) => {
+        if (data && data.length > 0) setLivePricing(data);
+      });
+    }
+  }, [pricingList, table?.id]);
 
   // Sync initial loser / payer name with customer name
   useEffect(() => {
@@ -118,9 +135,9 @@ export function ManageSessionModal({
   const isSnooker = table.kind === "Snooker";
 
   // Royal specific rates
-  const royalStdRates = pricingList.find((p) => p.category === "Royal") || { rate_30m: 300, rate_60m: 500, slot1_mins: 30, slot2_mins: 60 };
-  const royalRDRates = pricingList.find((p) => p.category === "Royal_RD") || royalStdRates;
-  const royalShuffleRates = pricingList.find((p) => p.category === "Royal_Shuffle") || {
+  const royalStdRates = livePricing.find((p) => p.category === "Royal") || { rate_30m: 300, rate_60m: 500, slot1_mins: 30, slot2_mins: 60 };
+  const royalRDRates = livePricing.find((p) => p.category === "Royal_RD") || royalStdRates;
+  const royalShuffleRates = livePricing.find((p) => p.category === "Royal_Shuffle") || {
     rate_30m: 350,
     rate_60m: 600,
     slot1_mins: royalStdRates.slot1_mins || 30,
@@ -128,9 +145,9 @@ export function ManageSessionModal({
   };
 
   // Snooker specific rates
-  const snookerStdRates = pricingList.find((p) => p.category === "Snooker") || { rate_30m: 200, rate_60m: 350, slot1_mins: 30, slot2_mins: 60 };
-  const snookerRDRates = pricingList.find((p) => p.category === "Snooker_RD") || snookerStdRates;
-  const snookerShuffleRates = pricingList.find((p) => p.category === "Snooker_Shuffle") || {
+  const snookerStdRates = livePricing.find((p) => p.category === "Snooker") || { rate_30m: 200, rate_60m: 350, slot1_mins: 30, slot2_mins: 60 };
+  const snookerRDRates = livePricing.find((p) => p.category === "Snooker_RD") || snookerStdRates;
+  const snookerShuffleRates = livePricing.find((p) => p.category === "Snooker_Shuffle") || {
     rate_30m: 250,
     rate_60m: 400,
     slot1_mins: snookerStdRates.slot1_mins || 30,
@@ -138,7 +155,7 @@ export function ManageSessionModal({
   };
 
   // Pool rates
-  const poolRates = pricingList.find((p) => p.category === "Pool") || { rate_30m: 150, rate_60m: 250, slot1_mins: 30, slot2_mins: 60 };
+  const poolRates = livePricing.find((p) => p.category === "Pool") || { rate_30m: 150, rate_60m: 250, slot1_mins: 30, slot2_mins: 60 };
 
   let pricing: { rate_30m: number; rate_60m: number; slot1_mins?: number; slot2_mins?: number };
   if (isRoyal) {
@@ -152,19 +169,21 @@ export function ManageSessionModal({
   const slot1Mins = pricing.slot1_mins || 30;
   const slot2Mins = pricing.slot2_mins || 60;
 
-  // Calculate bill components (strictly table match fee + items, no double-counting or inflated overages)
-  const baseTableFee = (table.table_amount && table.table_amount > 0)
+  // Calculate bill components (strictly original agreed table match fee + items, no double-counting)
+  const baseTableFee = table.table_amount != null
     ? table.table_amount
     : (table.duration_choice === "1h" ? pricing.rate_60m : pricing.rate_30m);
   const itemsTotal = existingItems.reduce((acc, it) => acc + (it.total_price || 0), 0);
   const discountVal = Math.max(0, parseFloat(discountAmount) || 0);
   const totalBill = Math.max(0, baseTableFee + itemsTotal - discountVal);
+  const advancePaid = Math.max(0, Number(table.cash_paid || 0) + Number(table.upi_paid || 0));
+  const remainingDue = Math.max(0, totalBill - advancePaid);
 
-  // Payment amounts
+  // Payment amounts (remaining to collect at settlement)
   const cashVal = Math.max(0, parseFloat(cashAmount) || 0);
   const upiVal = Math.max(0, parseFloat(upiAmount) || 0);
   const totalReceived = cashVal + upiVal;
-  const remainingUdhar = Math.max(0, totalBill - totalReceived);
+  const remainingUdhar = Math.max(0, remainingDue - totalReceived);
 
   // Line total for currently edited custom add-on
   const customLineTotal = Math.max(0, (customQuantity || 0) * (parseFloat(customUnitPrice) || 0));
@@ -277,11 +296,54 @@ export function ManageSessionModal({
     setIsExtending(false);
   };
 
+  // Record advance payment while session remains active
+  const handleRecordAdvance = async () => {
+    if (!table.current_session_id) {
+      setErrorMsg("No active session ID found.");
+      return;
+    }
+    const advCashVal = Math.max(0, parseFloat(advanceCash) || 0);
+    const advUpiVal = Math.max(0, parseFloat(advanceUpi) || 0);
+    if (advCashVal + advUpiVal <= 0) {
+      setErrorMsg("Please enter an advance Cash or UPI amount greater than ₹0.");
+      return;
+    }
+    if (advCashVal + advUpiVal > remainingDue) {
+      setErrorMsg(`Advance payment cannot exceed remaining balance due (₹${remainingDue}).`);
+      return;
+    }
+    setIsRecordingAdvance(true);
+    setErrorMsg(null);
+    const res = await recordAdvancePayment({
+      tableId: table.id,
+      sessionId: table.current_session_id,
+      cashReceived: advCashVal,
+      upiReceived: advUpiVal,
+      upiReference: upiRef.trim() || undefined,
+      managerName: user?.username || "manager",
+    });
+    if (res.success) {
+      setAdvanceCash("");
+      setAdvanceUpi("");
+      setActionFeedback(`Advance of ₹${advCashVal + advUpiVal} recorded! Match continues active.`);
+      onSessionUpdated();
+      setTimeout(() => setActionFeedback(null), 3500);
+    } else {
+      setErrorMsg(res.error || "Failed to record advance payment.");
+    }
+    setIsRecordingAdvance(false);
+  };
+
   // Collect payment & close session
   const handleCollectPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!table.current_session_id) {
       setErrorMsg("No active session ID found.");
+      return;
+    }
+
+    if (totalReceived > remainingDue) {
+      setErrorMsg(`Total collected (₹${totalReceived}) cannot exceed remaining due (₹${remainingDue}).`);
       return;
     }
 
@@ -455,7 +517,7 @@ export function ManageSessionModal({
               <span>{table.player || "Walk-in Match"}</span>
             </div>
             <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
-              Booked: {table.duration_choice || "30m"}{table.game_type ? ` · ${table.game_type}` : ""} · Bill: ₹{totalBill}
+              Booked: {table.duration_choice === "1h" ? `${slot2Mins}m` : `${slot1Mins}m`}{table.game_type ? ` · ${table.game_type}` : ""} · Bill: ₹{totalBill}{advancePaid > 0 ? ` · Adv: ₹${advancePaid}` : ""}
             </div>
           </div>
 
@@ -1065,37 +1127,120 @@ export function ManageSessionModal({
 
               <div style={{ height: 1, background: "var(--border-subtle)", margin: "4px 0" }} />
 
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 16, fontWeight: 800 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 15, fontWeight: 800 }}>
                 <span>Final Total Bill:</span>
-                <span style={{ color: "var(--accent-primary)", fontFamily: "var(--font-mono)" }}>₹{totalBill}</span>
+                <span style={{ color: "var(--text-primary)", fontFamily: "var(--font-mono)" }}>₹{totalBill}</span>
+              </div>
+
+              {advancePaid > 0 && (
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
+                  <span style={{ color: "var(--accent-primary)", fontWeight: 600 }}>Advance Already Paid:</span>
+                  <span style={{ fontFamily: "var(--font-mono)", color: "var(--accent-primary)", fontWeight: 700 }}>-₹{advancePaid}</span>
+                </div>
+              )}
+
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 16, fontWeight: 800 }}>
+                <span>Remaining Due:</span>
+                <span style={{ color: "var(--accent-primary)", fontFamily: "var(--font-mono)" }}>₹{remainingDue}</span>
               </div>
             </div>
 
+            {/* Record Advance Payment (Keep Match Active) */}
+            {isPlaying && remainingDue > 0 && (
+              <div
+                style={{
+                  background: "rgba(16, 185, 129, 0.06)",
+                  padding: "10px 12px",
+                  borderRadius: "var(--r-xs)",
+                  border: "1px solid rgba(16, 185, 129, 0.22)",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                  <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--accent-primary)" }}>
+                    Record Advance Payment (Keep Table Active)
+                  </span>
+                  <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>Optional partial upfront</span>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 8, alignItems: "center" }}>
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="Adv Cash ₹"
+                    value={advanceCash}
+                    onChange={(e) => setAdvanceCash(e.target.value)}
+                    style={{
+                      height: 32,
+                      padding: "0 8px",
+                      background: "var(--bg-surface-raised)",
+                      border: "1px solid var(--border-default)",
+                      borderRadius: "var(--r-xs)",
+                      color: "var(--text-primary)",
+                      fontSize: 12.5,
+                      fontFamily: "var(--font-mono)",
+                    }}
+                  />
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="Adv UPI ₹"
+                    value={advanceUpi}
+                    onChange={(e) => setAdvanceUpi(e.target.value)}
+                    style={{
+                      height: 32,
+                      padding: "0 8px",
+                      background: "var(--bg-surface-raised)",
+                      border: "1px solid var(--border-default)",
+                      borderRadius: "var(--r-xs)",
+                      color: "var(--text-primary)",
+                      fontSize: 12.5,
+                      fontFamily: "var(--font-mono)",
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={isRecordingAdvance}
+                    onClick={handleRecordAdvance}
+                    className="btn"
+                    style={{
+                      height: 32,
+                      padding: "0 10px",
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      borderColor: "rgba(16, 185, 129, 0.4)",
+                      color: "var(--accent-primary)",
+                    }}
+                  >
+                    {isRecordingAdvance ? "Saving..." : "+ Save Advance"}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Quick Settle Shortcuts */}
             <div>
-              <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Quick Auto-Fill:</div>
+              <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Quick Auto-Fill (Remaining Due):</div>
               <div style={{ display: "flex", gap: 6 }}>
                 <button
                   type="button"
                   onClick={() => {
-                    setCashAmount(String(totalBill));
+                    setCashAmount(String(remainingDue));
                     setUpiAmount("");
                   }}
                   className="btn"
                   style={{ flex: 1, height: 28, fontSize: 11 }}
                 >
-                  Full Cash (₹{totalBill})
+                  Full Cash (₹{remainingDue})
                 </button>
                 <button
                   type="button"
                   onClick={() => {
-                    setUpiAmount(String(totalBill));
+                    setUpiAmount(String(remainingDue));
                     setCashAmount("");
                   }}
                   className="btn"
                   style={{ flex: 1, height: 28, fontSize: 11 }}
                 >
-                  Full UPI (₹{totalBill})
+                  Full UPI (₹{remainingDue})
                 </button>
                 <button
                   type="button"
@@ -1106,7 +1251,7 @@ export function ManageSessionModal({
                   className="btn"
                   style={{ flex: 1, height: 28, fontSize: 11, color: "var(--amber)" }}
                 >
-                  Full Udhar
+                  Remaining Udhar
                 </button>
               </div>
             </div>

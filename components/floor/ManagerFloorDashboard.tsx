@@ -33,6 +33,7 @@ import {
   formatCountdown,
   voidOrDeleteSession,
 } from "@/lib/turso/service";
+import { getClubTodayStr, toClubDateStr } from "@/lib/timezone";
 import type { ClubTable, Product, SessionRow, TablePricing } from "@/lib/types";
 import { FloorTableCard } from "./FloorTableCard";
 import { StartSessionModal } from "./StartSessionModal";
@@ -56,7 +57,11 @@ export function ManagerFloorDashboard() {
   // Modals state
   const [startModalTable, setStartModalTable] = useState<ClubTable | null>(null);
   const [startModalGameType, setStartModalGameType] = useState<"Standard" | "RD" | "Shuffle" | undefined>(undefined);
-  const [manageModalTable, setManageModalTable] = useState<ClubTable | null>(null);
+  const [manageModalTableId, setManageModalTableId] = useState<string | null>(null);
+  const manageModalTable = useMemo(
+    () => (manageModalTableId ? tables.find((t) => t.id === manageModalTableId) || null : null),
+    [tables, manageModalTableId]
+  );
   const [udharModalOpen, setUdharModalOpen] = useState(false);
   const [cafeModalOpen, setCafeModalOpen] = useState(false);
   const [deleteConfirmTable, setDeleteConfirmTable] = useState<ClubTable | null>(null);
@@ -177,11 +182,11 @@ export function ManagerFloorDashboard() {
     (t) => (t.remaining_seconds ?? 0) <= 300 // <= 5 mins or time up
   );
 
-  // Today's pending Udhar credit
+  // Today's pending Udhar credit (IST)
   const todayPendingUdhar = useMemo(() => {
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = getClubTodayStr();
     return sessions
-      .filter((s) => s.started_at.startsWith(todayStr) && (s.udhar_amount || (!s.paid && s.amount)))
+      .filter((s) => toClubDateStr(s.started_at) === todayStr && s.status === "completed" && (s.udhar_amount || (!s.paid && s.amount)))
       .reduce((sum, s) => sum + (s.udhar_amount || (!s.paid ? s.amount : 0)), 0);
   }, [sessions]);
 
@@ -403,7 +408,7 @@ export function ManagerFloorDashboard() {
               .map((t) => (
                 <button
                   key={t.id}
-                  onClick={() => setManageModalTable(t)}
+                  onClick={() => setManageModalTableId(t.id)}
                   className="btn"
                   style={{
                     height: 32,
@@ -437,7 +442,7 @@ export function ManagerFloorDashboard() {
                   setStartModalGameType(g);
                   setStartModalTable(t);
                 }}
-                onManageSession={(t) => setManageModalTable(t)}
+                onManageSession={(t) => setManageModalTableId(t.id)}
               />
             );
           })}
@@ -509,7 +514,7 @@ export function ManagerFloorDashboard() {
                     <td style={{ padding: "10px 16px", textAlign: "right" }}>
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 6, justifyContent: "flex-end" }}>
                         <button
-                          onClick={() => setManageModalTable(t)}
+                          onClick={() => setManageModalTableId(t.id)}
                           className="btn"
                           style={{ height: 28, fontSize: 11.5, padding: "0 10px" }}
                         >
@@ -566,9 +571,8 @@ export function ManagerFloorDashboard() {
           table={manageModalTable}
           products={products}
           pricingList={pricingList}
-          onClose={() => setManageModalTable(null)}
+          onClose={() => setManageModalTableId(null)}
           onSessionUpdated={() => {
-            setManageModalTable(null);
             loadFloorData();
           }}
         />

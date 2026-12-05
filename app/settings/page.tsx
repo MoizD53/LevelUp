@@ -1,9 +1,9 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
-import { Save, CheckCircle2, AlertCircle, RefreshCw } from "lucide-react";
+import { Save, CheckCircle2, AlertCircle, RefreshCw, Clock } from "lucide-react";
 import { useAuth } from "@/lib/auth/AuthContext";
-import { getTablePricing, saveAllTablePricing } from "@/lib/turso/service";
+import { getTablePricing, saveAllTablePricing, getClubSettings, saveClubSettings } from "@/lib/turso/service";
 import type { TableKind } from "@/lib/types";
 
 interface PricingRowState {
@@ -105,11 +105,26 @@ export default function TablePricingSettingsPage() {
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
   const [isDirty, setIsDirty] = useState(false);
 
-  // Load persisted rates from database
-  const loadRates = useCallback(async () => {
+  // Club Operating Hours (Opening & Closing Times)
+  const [openingTime, setOpeningTime] = useState("10:00");
+  const [closingTime, setClosingTime] = useState("02:00");
+  const [allowOvernight, setAllowOvernight] = useState(true);
+  const [timingsSaving, setTimingsSaving] = useState(false);
+  const [timingsDirty, setTimingsDirty] = useState(false);
+
+  // Load persisted rates & club operating hours from database
+  const loadRates = useCallback(async (preserveFeedback = false) => {
     setLoading(true);
     try {
-      const pricingList = await getTablePricing();
+      const [pricingList, clubSettings] = await Promise.all([
+        getTablePricing(),
+        getClubSettings(),
+      ]);
+      setOpeningTime(clubSettings.opening_time || "10:00");
+      setClosingTime(clubSettings.closing_time || "02:00");
+      setAllowOvernight(clubSettings.allow_overnight ?? true);
+      setTimingsDirty(false);
+
       const loaded: Record<string, PricingRowState> = {
         Royal: { rate_30m: 300, rate_60m: 500, slot1_mins: 30, slot2_mins: 60 },
         Royal_RD: { rate_30m: 300, rate_60m: 500, slot1_mins: 30, slot2_mins: 60 },
@@ -154,10 +169,12 @@ export default function TablePricingSettingsPage() {
       setIsDirty(false);
     } catch (err) {
       console.error("Failed to load table pricing:", err);
-      setFeedback({
-        type: "error",
-        message: "Failed to load current prices from database.",
-      });
+      if (!preserveFeedback) {
+        setFeedback({
+          type: "error",
+          message: "Failed to load current prices from database.",
+        });
+      }
     } finally {
       setLoading(false);
     }
@@ -236,6 +253,14 @@ export default function TablePricingSettingsPage() {
         setIsSaving(false);
         return;
       }
+      if (row.slot1_mins >= row.slot2_mins) {
+        setFeedback({
+          type: "error",
+          message: `Invalid time slots for ${item.name}: Slot 1 (${row.slot1_mins}m) must be shorter than Slot 2 (${row.slot2_mins}m).`,
+        });
+        setIsSaving(false);
+        return;
+      }
     }
 
     const payload = CATEGORY_CONFIG.map((c) => ({
@@ -246,17 +271,6 @@ export default function TablePricingSettingsPage() {
       slot2_mins: rates[c.categoryKey]?.slot2_mins || 60,
     }));
 
-    // Also update legacy 'Snooker' category to match Snooker_RD
-    if (rates["Snooker_RD"]) {
-      payload.push({
-        category: "Snooker",
-        rate_30m: rates["Snooker_RD"].rate_30m,
-        rate_60m: rates["Snooker_RD"].rate_60m,
-        slot1_mins: rates["Snooker_RD"].slot1_mins || 30,
-        slot2_mins: rates["Snooker_RD"].slot2_mins || 60,
-      });
-    }
-
     const result = await saveAllTablePricing(
       payload,
       user?.username || (isOwner ? "owner" : "manager"),
@@ -264,15 +278,15 @@ export default function TablePricingSettingsPage() {
     );
 
     if (result.success) {
-      setInitialRates(rates);
-      setIsDirty(false);
+      // Re-fetch from DB so UI strictly verifies persisted database state
+      await loadRates(true);
       setFeedback({
         type: "success",
-        message: "Table prices saved successfully and updated live on the floor.",
+        message: "Table prices and slot durations saved to database and updated live on the floor.",
       });
       setTimeout(() => {
         setFeedback((prev) => (prev?.type === "success" ? null : prev));
-      }, 4000);
+      }, 4500);
     } else {
       setFeedback({
         type: "error",
@@ -282,6 +296,67 @@ export default function TablePricingSettingsPage() {
 
     setIsSaving(false);
   };
+
+  const handleSaveTimings = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setTimingsSaving(true);
+    setFeedback(null);
+
+    if (openingTime === closingTime) {
+      setFeedback({
+        type: "error",
+        message: "Opening time and closing time cannot be identical.",
+      });
+      setTimingsSaving(false);
+      return;
+    }
+
+    if (!allowOvernight && closingTime <= openingTime) {
+      setFeedback({
+        type: "error",
+        message: "Closing time must be after opening time unless Overnight Closing is enabled.",
+      });
+      setTimingsSaving(false);
+      return;
+    }
+
+    const res = await saveClubSettings({
+      opening_time: openingTime,
+      closing_time: closingTime,
+      allow_overnight: allowOvernight,
+      updatedBy: user?.username || (isOwner ? "owner" : "manager"),
+      userRole: user?.role || (isOwner ? "owner" : "staff"),
+    });
+
+    if (res.success) {
+      await loadRates(true);
+      setTimingsDirty(false);
+      setFeedback({
+        type: "success",
+        message: `Club operating hours saved (${openingTime} – ${closingTime}${closingTime < openingTime ? " next day" : ""}).`,
+      });
+      setTimeout(() => {
+        setFeedback((prev) => (prev?.type === "success" ? null : prev));
+      }, 4500);
+    } else {
+      setFeedback({
+        type: "error",
+        message: res.error || "Failed to save club operating timings.",
+      });
+    }
+
+    setTimingsSaving(false);
+  };
+
+  // Compute human-readable club operating hours duration
+  const [openH, openM] = openingTime.split(":").map(Number);
+  const [closeH, closeM] = closingTime.split(":").map(Number);
+  const openTotalM = (openH || 0) * 60 + (openM || 0);
+  const closeTotalM = (closeH || 0) * 60 + (closeM || 0);
+  const isOvernightWindow = closeTotalM < openTotalM;
+  const shiftDurationMins = isOvernightWindow
+    ? 24 * 60 - openTotalM + closeTotalM
+    : Math.max(0, closeTotalM - openTotalM);
 
   return (
     <>
@@ -368,6 +443,154 @@ export default function TablePricingSettingsPage() {
           <span>{feedback.message}</span>
         </div>
       )}
+
+      {/* Club Operating Hours & Overnight Timings Card */}
+      <form
+        onSubmit={handleSaveTimings}
+        className="glass-card"
+        style={{
+          padding: 20,
+          background: "var(--bg-surface)",
+          border: "1px solid var(--border-default)",
+          borderRadius: "var(--r-md)",
+          marginBottom: 24,
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 12,
+            paddingBottom: 12,
+            marginBottom: 14,
+            borderBottom: "1px solid var(--border-subtle)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <Clock size={18} style={{ color: "var(--accent-primary)" }} />
+            <div>
+              <h3 style={{ fontSize: 15, fontWeight: 700, color: "var(--text-primary)", margin: 0 }}>
+                Club Operating Timings
+              </h3>
+              <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+                Configure opening &amp; closing hours (supports overnight closing past midnight).
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <span
+              className="badge"
+              style={{
+                fontSize: 11,
+                fontFamily: "var(--font-mono)",
+                background: isOvernightWindow ? "rgba(59, 130, 246, 0.14)" : "rgba(0, 199, 138, 0.12)",
+                color: isOvernightWindow ? "#60A5FA" : "var(--accent-primary)",
+              }}
+            >
+              {Math.floor(shiftDurationMins / 60)}h {shiftDurationMins % 60}m{" "}
+              {isOvernightWindow ? "(Overnight)" : "Daily"}
+            </span>
+            <button
+              type="submit"
+              disabled={timingsSaving || loading}
+              className="btn btn-primary"
+              style={{ height: 32, padding: "0 14px", fontSize: 12, fontWeight: 700, gap: 6 }}
+            >
+              <Save size={13} />
+              <span>{timingsSaving ? "Saving..." : timingsDirty ? "Save Timings *" : "Save Timings"}</span>
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 14, alignItems: "end" }}>
+          <div>
+            <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 4 }}>
+              Opening Time
+            </label>
+            <input
+              type="time"
+              value={openingTime}
+              onChange={(e) => {
+                setOpeningTime(e.target.value);
+                setTimingsDirty(true);
+                if (feedback) setFeedback(null);
+              }}
+              style={{
+                width: "100%",
+                height: 38,
+                padding: "0 10px",
+                background: "var(--bg-surface-inset)",
+                border: "1px solid var(--border-default)",
+                borderRadius: "var(--r-xs)",
+                color: "var(--text-primary)",
+                fontSize: 14,
+                fontWeight: 700,
+                fontFamily: "var(--font-mono)",
+              }}
+            />
+          </div>
+
+          <div>
+            <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 4 }}>
+              Closing Time {isOvernightWindow ? "(Next Day)" : ""}
+            </label>
+            <input
+              type="time"
+              value={closingTime}
+              onChange={(e) => {
+                const nextClose = e.target.value;
+                setClosingTime(nextClose);
+                if (nextClose < openingTime) setAllowOvernight(true);
+                setTimingsDirty(true);
+                if (feedback) setFeedback(null);
+              }}
+              style={{
+                width: "100%",
+                height: 38,
+                padding: "0 10px",
+                background: "var(--bg-surface-inset)",
+                border: "1px solid var(--border-default)",
+                borderRadius: "var(--r-xs)",
+                color: "var(--text-primary)",
+                fontSize: 14,
+                fontWeight: 700,
+                fontFamily: "var(--font-mono)",
+              }}
+            />
+          </div>
+
+          <label
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              height: 38,
+              padding: "0 12px",
+              background: "var(--bg-surface-inset)",
+              border: "1px solid var(--border-subtle)",
+              borderRadius: "var(--r-xs)",
+              fontSize: 12,
+              fontWeight: 600,
+              color: "var(--text-secondary)",
+              cursor: "pointer",
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={allowOvernight}
+              onChange={(e) => {
+                setAllowOvernight(e.target.checked);
+                setTimingsDirty(true);
+                if (feedback) setFeedback(null);
+              }}
+            />
+            <span>Allow overnight closing (past midnight)</span>
+          </label>
+        </div>
+      </form>
 
       {/* Clean Table & Game Pricing Cards */}
       <div

@@ -1,6 +1,14 @@
 import { getTursoClient } from "./client";
+import {
+  CLUB_TIMEZONE,
+  toClubDateStr,
+  getClubTodayStr,
+  getClubYesterdayStr,
+  enumerateDateRange,
+} from "@/lib/timezone";
 import type {
   ClubTable,
+  ClubSettings,
   Product,
   SessionRow,
   Expense,
@@ -10,6 +18,9 @@ import type {
   TableKind,
   SessionItem,
   UdharDebtor,
+  PaymentTransaction,
+  DailyFinancialSummary,
+  FinancialReportResult,
 } from "@/lib/types";
 
 const DEFAULT_CLUB_TABLES: ClubTable[] = [
@@ -60,14 +71,9 @@ export function calculateAccruedBill(
   return Math.max(minFee, accrued);
 }
 
-/** Gets today's and yesterday's date string YYYY-MM-DD in local time */
+/** Gets today's and yesterday's date string YYYY-MM-DD in configured club timezone (Asia/Kolkata) */
 function getLocalDateStrings() {
-  const now = new Date();
-  const today = now.toLocaleDateString("en-CA");
-  const yDate = new Date(now);
-  yDate.setDate(yDate.getDate() - 1);
-  const yesterday = yDate.toLocaleDateString("en-CA");
-  return { today, yesterday };
+  return { today: getClubTodayStr(), yesterday: getClubYesterdayStr() };
 }
 
 /** 1. Fetch real club tables from Turso with live timer & session merge */
@@ -137,6 +143,9 @@ export async function getLiveTables(): Promise<ClubTable[]> {
         elapsed: isPlaying && startIso ? formatDurationFromStart(String(startIso)) : undefined,
         bill,
         table_amount: tableAmount,
+        cash_paid: activeSess ? Number(activeSess.cash_paid || 0) : 0,
+        upi_paid: activeSess ? Number(activeSess.upi_paid || 0) : 0,
+        udhar_amount: activeSess ? Number(activeSess.udhar_amount || 0) : 0,
         notes: row.notes ? String(row.notes) : undefined,
         remaining_seconds: remainingSec,
         is_time_up: isTimeUp,
@@ -233,70 +242,51 @@ export async function getLiveSessions(limit: number = 50): Promise<SessionRow[]>
   }
 }
 
-/** 4. Business Overview KPIs (calculated from real database records) */
+/** 4. Business Overview KPIs (reconciled with Financial Report in configured club timezone) */
 export async function getBusinessKPIs(): Promise<BusinessKPIs> {
   const { today, yesterday } = getLocalDateStrings();
   try {
-    const client = getTursoClient();
+    const [report, client] = await Promise.all([
+      getFinancialReport({ startDate: yesterday, endDate: today }),
+      Promise.resolve(getTursoClient()),
+    ]);
 
-    // Query today's & yesterday's sessions
+    // Query today's & yesterday's sessions in club timezone (+330 mins IST) for unique customer count & billed totals
     const sessionsRes = await client.execute({
-      sql: `SELECT customer_name, customer_phone, started_at, final_total, table_amount, items_amount, 
-                   paid, payment_status, payment_method, cash_paid, upi_paid, udhar_amount, status 
-            FROM sessions 
-            WHERE date(started_at) >= ?`,
-      args: [yesterday],
-    });
-
-    // Query today's & yesterday's expenses
-    const expensesRes = await client.execute({
-      sql: `SELECT amount, expense_date FROM expenses WHERE expense_date >= ?`,
-      args: [yesterday],
+      sql: `SELECT customer_name, customer_phone, started_at, final_total, status
+            FROM sessions
+            WHERE status != 'voided'
+              AND date(started_at, '+330 minutes') >= ?
+              AND date(started_at, '+330 minutes') <= ?`,
+      args: [yesterday, today],
     });
 
     const todayCustomersSet = new Set<string>();
     const yesterdayCustomersSet = new Set<string>();
-
-    let todayCollection = 0;
-    let yesterdayCollection = 0;
-    let cashCollection = 0;
-    let digitalCollection = 0;
     let totalRevenueBilled = 0;
 
     for (const row of sessionsRes.rows as any[]) {
-      if (row.status === "voided") continue;
-      const dateStr = String(row.started_at).slice(0, 10);
+      const dateStr = toClubDateStr(String(row.started_at));
       const custIdentifier = (row.customer_phone || row.customer_name || "").toLowerCase().trim();
       const amount = Number(row.final_total || 0);
-      const isPaid = Boolean(row.paid) || row.payment_status === "Paid";
-      const cash = Number(row.cash_paid || (isPaid && row.payment_method === "cash" ? amount : 0));
-      const upi = Number(row.upi_paid || (isPaid && row.payment_method === "upi" ? amount : 0));
-      const collected = cash + upi;
 
       if (dateStr === today) {
         if (custIdentifier) todayCustomersSet.add(custIdentifier);
         totalRevenueBilled += amount;
-        todayCollection += collected > 0 ? collected : (isPaid ? amount : 0);
-        cashCollection += cash;
-        digitalCollection += upi;
       } else if (dateStr === yesterday) {
         if (custIdentifier) yesterdayCustomersSet.add(custIdentifier);
-        yesterdayCollection += collected > 0 ? collected : (isPaid ? amount : 0);
       }
     }
 
-    let todayExpenses = 0;
-    let yesterdayExpenses = 0;
+    const todayRow = report.dailyBreakdown.find((d) => d.date === today);
+    const yesterdayRow = report.dailyBreakdown.find((d) => d.date === yesterday);
 
-    for (const row of expensesRes.rows as any[]) {
-      const expDate = String(row.expense_date).slice(0, 10);
-      const amt = Number(row.amount || 0);
-      if (expDate === today) {
-        todayExpenses += amt;
-      } else if (expDate === yesterday) {
-        yesterdayExpenses += amt;
-      }
-    }
+    const todayCollection = todayRow?.revenue ?? 0;
+    const yesterdayCollection = yesterdayRow?.revenue ?? 0;
+    const cashCollection = todayRow?.cashRevenue ?? 0;
+    const digitalCollection = todayRow?.digitalRevenue ?? 0;
+    const todayExpenses = todayRow?.expenses ?? 0;
+    const yesterdayExpenses = yesterdayRow?.expenses ?? 0;
 
     return {
       todayCustomers: todayCustomersSet.size,
@@ -329,7 +319,7 @@ export async function getBusinessKPIs(): Promise<BusinessKPIs> {
   }
 }
 
-/** 5. Today's Table Activity by Category (Royal, Snooker, Pool) */
+/** 5. Today's Table Activity by Category (Royal, Snooker, Pool) in configured club timezone */
 export async function getCategoryTableUsageToday(): Promise<Record<TableKind, CategoryTableUsage>> {
   const { today } = getLocalDateStrings();
   const baseMap: Record<TableKind, CategoryTableUsage> = {
@@ -377,11 +367,11 @@ export async function getCategoryTableUsageToday(): Promise<Record<TableKind, Ca
       }
     }
 
-    // Query today's sessions (excluding voided)
+    // Query today's sessions in club timezone (+330 mins IST, excluding voided)
     const sessionsRes = await client.execute({
-      sql: `SELECT table_kind, customer_name, customer_phone, final_total, paid, duration_minutes 
+      sql: `SELECT table_kind, customer_name, customer_phone, final_total, cash_paid, upi_paid, paid, duration_minutes 
             FROM sessions 
-            WHERE date(started_at) = ? AND status != 'voided'`,
+            WHERE date(started_at, '+330 minutes') = ? AND status != 'voided'`,
       args: [today],
     });
 
@@ -400,10 +390,9 @@ export async function getCategoryTableUsageToday(): Promise<Record<TableKind, Ca
       if (cust) custSets[kind].add(cust);
 
       const billed = Number(s.final_total || 0);
+      const actualCollected = Number(s.cash_paid || 0) + Number(s.upi_paid || 0);
       baseMap[kind].totalBilled += billed;
-      if (s.paid) {
-        baseMap[kind].amountCollected += billed;
-      }
+      baseMap[kind].amountCollected += actualCollected > 0 ? actualCollected : (s.paid ? billed : 0);
       baseMap[kind].totalOccupiedMinutes += Number(s.duration_minutes || 0);
     }
 
@@ -617,44 +606,76 @@ export async function updateTablePricing(
   }
 }
 
-/** 6b. Batch Save Table Pricing for All Categories (Owner & Manager Authorized) */
+/** 6b. Batch Save Table Pricing for All Categories (Atomic, Validated, Preserves Historical Sessions) */
 export async function saveAllTablePricing(
   rates: { category: string; rate_30m: number; rate_60m: number; slot1_mins?: number; slot2_mins?: number }[],
   updatedBy: string = "manager",
   userRole: string = "staff"
 ): Promise<{ success: boolean; error?: string }> {
-  // Validate authorized roles on server
+  // Validate authorized roles
   if (userRole !== "owner" && userRole !== "staff") {
     return { success: false, error: "Unauthorized: Only managers and owners are permitted to update table rates." };
   }
 
-  // Validate non-negative numbers
+  // Deduplicate by category (reject accidental duplicate keys)
+  const seenCategories = new Set<string>();
+  const normalizedRates: {
+    category: string;
+    rate_30m: number;
+    rate_60m: number;
+    slot1_mins: number;
+    slot2_mins: number;
+  }[] = [];
+
   for (const r of rates) {
-    if (isNaN(r.rate_30m) || r.rate_30m < 0 || isNaN(r.rate_60m) || r.rate_60m < 0) {
+    const cat = String(r.category || "").trim();
+    if (!cat) {
+      return { success: false, error: "Category name cannot be empty." };
+    }
+    if (seenCategories.has(cat)) {
+      return { success: false, error: `Duplicate pricing category detected: ${cat}.` };
+    }
+    seenCategories.add(cat);
+
+    const r30 = Number(r.rate_30m);
+    const r60 = Number(r.rate_60m);
+    const s1 = Number(r.slot1_mins ?? 30);
+    const s2 = Number(r.slot2_mins ?? 60);
+
+    if (!Number.isFinite(r30) || r30 < 0 || !Number.isFinite(r60) || r60 < 0) {
       return {
         success: false,
-        error: `Invalid tariff entered for ${r.category} table. All prices must be non-negative numeric amounts.`,
+        error: `Invalid tariff entered for ${cat}. All prices must be non-negative numeric amounts.`,
       };
     }
-    if (r.slot1_mins != null && (isNaN(r.slot1_mins) || r.slot1_mins <= 0)) {
+    if (!Number.isFinite(s1) || s1 < 1 || s1 > 720 || !Number.isFinite(s2) || s2 < 1 || s2 > 720) {
       return {
         success: false,
-        error: `Invalid slot 1 duration for ${r.category} table. Duration must be a positive number of minutes.`,
+        error: `Invalid slot duration for ${cat}. Durations must be between 1 and 720 minutes.`,
       };
     }
-    if (r.slot2_mins != null && (isNaN(r.slot2_mins) || r.slot2_mins <= 0)) {
+    if (s1 >= s2) {
       return {
         success: false,
-        error: `Invalid slot 2 duration for ${r.category} table. Duration must be a positive number of minutes.`,
+        error: `Invalid time slots for ${cat}: Slot 1 (${s1}m) must be shorter than Slot 2 (${s2}m) to prevent overlapping or duplicate slots.`,
       };
     }
+
+    normalizedRates.push({
+      category: cat,
+      rate_30m: r30,
+      rate_60m: r60,
+      slot1_mins: Math.round(s1),
+      slot2_mins: Math.round(s2),
+    });
   }
 
   try {
     const client = getTursoClient();
+    const statements: { sql: string; args: any[] }[] = [];
 
-    for (const r of rates) {
-      await client.execute({
+    for (const r of normalizedRates) {
+      statements.push({
         sql: `INSERT INTO table_pricing (id, category, rate_30m, rate_60m, slot1_mins, slot2_mins, updated_by, updated_at)
               VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
               ON CONFLICT (category) DO UPDATE SET
@@ -669,41 +690,33 @@ export async function saveAllTablePricing(
           r.category,
           r.rate_30m,
           r.rate_60m,
-          r.slot1_mins || 30,
-          r.slot2_mins || 60,
+          r.slot1_mins,
+          r.slot2_mins,
           updatedBy,
         ],
       });
 
-      // Update club_tables fleet baseline hourly rate for that category
-      if (r.category === "Royal") {
-        await client.execute({
-          sql: `UPDATE club_tables SET hourly_rate = ?, updated_at = datetime('now') WHERE kind = 'Royal'`,
-          args: [r.rate_60m],
-        });
-      } else if (r.category === "Snooker") {
-        await client.execute({
-          sql: `UPDATE club_tables SET hourly_rate = ?, updated_at = datetime('now') WHERE kind = 'Snooker'`,
-          args: [r.rate_60m],
-        });
-      } else if (r.category === "Pool") {
-        await client.execute({
-          sql: `UPDATE club_tables SET hourly_rate = ?, updated_at = datetime('now') WHERE kind = 'Pool'`,
-          args: [r.rate_60m],
+      // Update club_tables fleet baseline hourly rate for that category (does NOT mutate existing sessions)
+      if (r.category === "Royal" || r.category === "Snooker" || r.category === "Pool") {
+        statements.push({
+          sql: `UPDATE club_tables SET hourly_rate = ?, updated_at = datetime('now') WHERE kind = ?`,
+          args: [r.rate_60m, r.category],
         });
       }
     }
 
-    // Record audit trail
-    await client.execute({
+    // Record audit trail atomically with pricing updates
+    statements.push({
       sql: `INSERT INTO audit_logs (id, action, role, details) VALUES (?, ?, ?, ?)`,
       args: [
         `audit_${Date.now()}`,
         "UPDATE_ALL_PRICING",
         userRole,
-        JSON.stringify({ rates, updatedBy, userRole, timestamp: new Date().toISOString() }),
+        JSON.stringify({ rates: normalizedRates, updatedBy, userRole, timestamp: new Date().toISOString() }),
       ],
     });
+
+    await client.batch(statements, "write");
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("levelup_floor_update"));
@@ -721,8 +734,120 @@ export async function saveAllTablePricing(
   }
 }
 
+/** 6c. Club Operating Timings (Opening / Closing Hours with Overnight Support) */
+export async function getClubSettings(): Promise<ClubSettings> {
+  const fallback: ClubSettings = {
+    id: "default",
+    opening_time: "10:00",
+    closing_time: "02:00",
+    allow_overnight: true,
+    timezone: CLUB_TIMEZONE,
+  };
+  try {
+    const client = getTursoClient();
+    const res = await client.execute("SELECT * FROM club_settings WHERE id = 'default' LIMIT 1");
+    if (!res.rows || res.rows.length === 0) return fallback;
+    const r: any = res.rows[0];
+    return {
+      id: String(r.id || "default"),
+      opening_time: String(r.opening_time || "10:00"),
+      closing_time: String(r.closing_time || "02:00"),
+      allow_overnight: Boolean(r.allow_overnight ?? 1),
+      timezone: String(r.timezone || CLUB_TIMEZONE),
+      updated_by: r.updated_by ? String(r.updated_by) : undefined,
+      updated_at: r.updated_at ? String(r.updated_at) : undefined,
+    };
+  } catch (err) {
+    console.debug("Error loading club settings:", err);
+    return fallback;
+  }
+}
+
+export async function saveClubSettings(params: {
+  opening_time: string;
+  closing_time: string;
+  allow_overnight: boolean;
+  updatedBy?: string;
+  userRole?: string;
+}): Promise<{ success: boolean; error?: string }> {
+  const role = params.userRole || "staff";
+  if (role !== "owner" && role !== "staff") {
+    return { success: false, error: "Unauthorized: Only authorized users can update club timings." };
+  }
+
+  const timeRegex = /^([01]\d|2[0-3]):([0-5]\d)$/;
+  if (!timeRegex.test(params.opening_time) || !timeRegex.test(params.closing_time)) {
+    return { success: false, error: "Invalid time format. Please use HH:MM (24-hour format)." };
+  }
+  if (params.opening_time === params.closing_time) {
+    return { success: false, error: "Opening time and closing time cannot be identical." };
+  }
+  if (!params.allow_overnight && params.closing_time <= params.opening_time) {
+    return {
+      success: false,
+      error: "Closing time must be after opening time unless overnight operating hours are enabled.",
+    };
+  }
+
+  try {
+    const client = getTursoClient();
+    await client.batch(
+      [
+        {
+          sql: `INSERT INTO club_settings (id, opening_time, closing_time, allow_overnight, timezone, updated_by, updated_at)
+                VALUES ('default', ?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT (id) DO UPDATE SET
+                  opening_time = excluded.opening_time,
+                  closing_time = excluded.closing_time,
+                  allow_overnight = excluded.allow_overnight,
+                  timezone = excluded.timezone,
+                  updated_by = excluded.updated_by,
+                  updated_at = datetime('now')`,
+          args: [
+            params.opening_time,
+            params.closing_time,
+            params.allow_overnight ? 1 : 0,
+            CLUB_TIMEZONE,
+            params.updatedBy || "owner",
+          ],
+        },
+        {
+          sql: `INSERT INTO audit_logs (id, action, role, details) VALUES (?, ?, ?, ?)`,
+          args: [
+            `audit_${Date.now()}`,
+            "UPDATE_CLUB_TIMINGS",
+            role,
+            JSON.stringify({
+              opening_time: params.opening_time,
+              closing_time: params.closing_time,
+              allow_overnight: params.allow_overnight,
+              updatedBy: params.updatedBy || "owner",
+              timestamp: new Date().toISOString(),
+            }),
+          ],
+        },
+      ],
+      "write"
+    );
+
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("levelup_floor_update"));
+      try {
+        const bc = new BroadcastChannel("levelup_floor_sync");
+        bc.postMessage({ type: "floor_update", action: "update_club_settings" });
+        bc.close();
+      } catch (e) {}
+    }
+
+    return { success: true };
+  } catch (err) {
+    console.error("Failed to save club settings:", err);
+    return { success: false, error: String(err) };
+  }
+}
+
 /** 7. Expense Management */
-export async function getExpenses(filterCategory?: string, dateFrom?: string, dateTo?: string): Promise<Expense[]> {
+export async function getExpenses(filterCategory?: string, dateFrom?: string, dateTo?: string, limitCount: number = 1000): Promise<Expense[]> {
   try {
     const client = getTursoClient();
     let query = "SELECT * FROM expenses WHERE 1=1";
@@ -733,15 +858,16 @@ export async function getExpenses(filterCategory?: string, dateFrom?: string, da
       args.push(filterCategory);
     }
     if (dateFrom) {
-      query += " AND expense_date >= ?";
+      query += " AND date(expense_date) >= ?";
       args.push(dateFrom);
     }
     if (dateTo) {
-      query += " AND expense_date <= ?";
+      query += " AND date(expense_date) <= ?";
       args.push(dateTo);
     }
 
-    query += " ORDER BY expense_date DESC, created_at DESC LIMIT 100";
+    query += " ORDER BY expense_date DESC, created_at DESC LIMIT ?";
+    args.push(limitCount);
 
     const res = await client.execute({ sql: query, args });
     return res.rows.map((r: any) => ({
@@ -749,7 +875,7 @@ export async function getExpenses(filterCategory?: string, dateFrom?: string, da
       title: String(r.title),
       category: r.category as Expense["category"],
       amount: Number(r.amount),
-      expense_date: String(r.expense_date),
+      expense_date: String(r.expense_date).slice(0, 10),
       payment_method: r.payment_method as Expense["payment_method"],
       paid_to: String(r.paid_to),
       notes: r.notes ? String(r.notes) : undefined,
@@ -878,9 +1004,9 @@ export async function getStaffAccountability(): Promise<StaffStats[]> {
   try {
     const client = getTursoClient();
     const res = await client.execute({
-      sql: `SELECT created_by, status, paid, final_total 
-            FROM sessions 
-            WHERE date(started_at) = ? AND status != 'voided'`,
+      sql: `SELECT created_by, status, paid, final_total, cash_paid, upi_paid, udhar_amount
+            FROM sessions
+            WHERE date(started_at, '+330 minutes') = ? AND status != 'voided'`,
       args: [today],
     });
 
@@ -913,10 +1039,13 @@ export async function getStaffAccountability(): Promise<StaffStats[]> {
       if (r.status === "active") item.sessionsStarted += 1;
       if (r.status === "completed") item.sessionsCompleted += 1;
       const amt = Number(r.final_total || 0);
-      if (r.paid) {
-        item.collectionsRecorded += amt;
-      } else {
-        item.outstandingPayments += amt;
+      const collected = Number(r.cash_paid || 0) + Number(r.upi_paid || 0);
+      const effectiveCollected = collected > 0 ? collected : (r.paid ? amt : 0);
+      const udhar = r.udhar_amount != null ? Number(r.udhar_amount) : Math.max(0, amt - effectiveCollected);
+
+      item.collectionsRecorded += effectiveCollected;
+      if (!r.paid && udhar > 0) {
+        item.outstandingPayments += udhar;
       }
     }
 
@@ -1503,7 +1632,179 @@ export async function getSessionItems(sessionId: string): Promise<SessionItem[]>
   }
 }
 
-/** 20. Settle Payment & Free Table (Cash, UPI, Mixed, or Udhar) */
+/** Internal Helper: Backfill prior historical session payment into payment_transactions when transitioning a legacy session */
+async function ensurePriorSessionTransactions(client: ReturnType<typeof getTursoClient>, sess: any) {
+  const sessId = String(sess.id);
+  const existingCash = Number(sess.cash_paid || 0);
+  const existingUpi = Number(sess.upi_paid || 0);
+  const existingPaidTotal = existingCash + existingUpi;
+  if (existingPaidTotal <= 0) return;
+
+  const txCheck = await client.execute({
+    sql: "SELECT count(*) as cnt FROM payment_transactions WHERE session_id = ?",
+    args: [sessId],
+  });
+  const count = Number((txCheck.rows[0] as any)?.cnt || 0);
+  if (count > 0) return;
+
+  const priorMethod =
+    existingCash > 0 && existingUpi > 0
+      ? "split"
+      : existingUpi > 0
+      ? "upi"
+      : "cash";
+  const priorTimestamp = String(sess.ended_at || sess.started_at || new Date().toISOString());
+
+  await client.execute({
+    sql: `INSERT INTO payment_transactions (
+            id, session_id, transaction_type, amount, cash_amount, upi_amount,
+            payment_method, upi_reference, notes, recorded_by, recorded_at
+          ) VALUES (?, ?, 'settlement', ?, ?, ?, ?, ?, 'Prior historical collection', ?, ?)`,
+    args: [
+      `tx_hist_${sessId}_${Date.now()}`,
+      sessId,
+      existingPaidTotal,
+      existingCash,
+      existingUpi,
+      priorMethod,
+      sess.upi_reference || null,
+      sess.created_by || "manager",
+      priorTimestamp,
+    ],
+  });
+}
+
+/** 20a. Record Advance / Partial Payment on Active Session (Without Ending Session) */
+export async function recordAdvancePayment(params: {
+  tableId: string;
+  sessionId: string;
+  cashReceived: number;
+  upiReceived: number;
+  upiReference?: string;
+  notes?: string;
+  managerName?: string;
+}): Promise<{ success: boolean; error?: string }> {
+  try {
+    const cashAdd = Math.max(0, Number(params.cashReceived) || 0);
+    const upiAdd = Math.max(0, Number(params.upiReceived) || 0);
+    const addedTotal = cashAdd + upiAdd;
+    if (addedTotal <= 0) {
+      return { success: false, error: "Please enter an advance Cash or UPI amount greater than ₹0." };
+    }
+
+    const client = getTursoClient();
+    const sessRes = await client.execute({
+      sql: "SELECT * FROM sessions WHERE id = ? AND status = 'active'",
+      args: [params.sessionId],
+    });
+    if (!sessRes.rows || sessRes.rows.length === 0) {
+      return { success: false, error: "Active session not found." };
+    }
+
+    const sess: any = sessRes.rows[0];
+    const finalTotal = Number(sess.final_total || 0);
+    const existingCash = Number(sess.cash_paid || 0);
+    const existingUpi = Number(sess.upi_paid || 0);
+    const alreadyPaid = existingCash + existingUpi;
+    const remainingDue = Math.max(0, finalTotal - alreadyPaid);
+
+    if (addedTotal > remainingDue + 0.01) {
+      return {
+        success: false,
+        error: `Advance payment (₹${addedTotal}) exceeds remaining session balance of ₹${remainingDue}.`,
+      };
+    }
+
+    await ensurePriorSessionTransactions(client, sess);
+
+    const newCash = existingCash + cashAdd;
+    const newUpi = existingUpi + upiAdd;
+    const newPaidTotal = newCash + newUpi;
+    const isNowFull = newPaidTotal >= finalTotal;
+    const paymentStatus: "Paid" | "Partially Paid" | "Unpaid" = isNowFull ? "Paid" : "Partially Paid";
+    const paymentMethod = newCash > 0 && newUpi > 0 ? "split" : newUpi > 0 ? "upi" : "cash";
+    const txMethod = cashAdd > 0 && upiAdd > 0 ? "split" : upiAdd > 0 ? "upi" : "cash";
+    const nowIso = new Date().toISOString();
+    const txId = `tx_adv_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+
+    await client.batch(
+      [
+        {
+          sql: `INSERT INTO payment_transactions (
+                  id, session_id, transaction_type, amount, cash_amount, upi_amount,
+                  payment_method, upi_reference, notes, recorded_by, recorded_at
+                ) VALUES (?, ?, 'advance', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            txId,
+            params.sessionId,
+            addedTotal,
+            cashAdd,
+            upiAdd,
+            txMethod,
+            params.upiReference?.trim() || null,
+            params.notes?.trim() || "Session advance payment",
+            params.managerName || "manager",
+            nowIso,
+          ],
+        },
+        {
+          sql: `UPDATE sessions
+                SET cash_paid = ?,
+                    upi_paid = ?,
+                    paid = ?,
+                    payment_status = ?,
+                    payment_method = ?,
+                    upi_reference = COALESCE(?, upi_reference),
+                    updated_at = datetime('now')
+                WHERE id = ?`,
+          args: [
+            newCash,
+            newUpi,
+            isNowFull ? 1 : 0,
+            paymentStatus,
+            paymentMethod,
+            params.upiReference?.trim() || null,
+            params.sessionId,
+          ],
+        },
+        {
+          sql: `INSERT INTO audit_logs (id, action, role, target_id, details) VALUES (?, ?, ?, ?, ?)`,
+          args: [
+            `audit_adv_${Date.now()}`,
+            "ADVANCE_PAYMENT",
+            "staff",
+            params.tableId,
+            JSON.stringify({
+              sessionId: params.sessionId,
+              cash: cashAdd,
+              upi: upiAdd,
+              totalAdvance: newPaidTotal,
+              finalTotal,
+              manager: params.managerName || "manager",
+            }),
+          ],
+        },
+      ],
+      "write"
+    );
+
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("levelup_floor_update"));
+      try {
+        const bc = new BroadcastChannel("levelup_floor_sync");
+        bc.postMessage({ type: "floor_update", action: "advance_payment", tableId: params.tableId });
+        bc.close();
+      } catch (e) {}
+    }
+
+    return { success: true };
+  } catch (err) {
+    console.error("Failed to record advance payment:", err);
+    return { success: false, error: String(err) };
+  }
+}
+
+/** 20. Settle Payment & Free Table (Cash, UPI, Mixed, or Udhar — Preserves Any Prior Advances) */
 export async function collectFloorPayment(params: {
   tableId: string;
   sessionId: string;
@@ -1519,12 +1820,38 @@ export async function collectFloorPayment(params: {
 }): Promise<{ success: boolean; error?: string }> {
   try {
     const client = getTursoClient();
+    const cashAdd = Math.max(0, Number(params.cashReceived) || 0);
+    const upiAdd = Math.max(0, Number(params.upiReceived) || 0);
 
-    const totalPaid = params.cashReceived + params.upiReceived;
+    const sessRes = await client.execute({
+      sql: "SELECT * FROM sessions WHERE id = ?",
+      args: [params.sessionId],
+    });
+    const sess: any = sessRes.rows[0];
+    const existingCash = Number(sess?.cash_paid || 0);
+    const existingUpi = Number(sess?.upi_paid || 0);
+
+    if (existingCash + existingUpi + cashAdd + upiAdd > params.finalTotal + 0.01) {
+      const remainingDue = Math.max(0, params.finalTotal - existingCash - existingUpi);
+      return {
+        success: false,
+        error: `Collected amount (₹${cashAdd + upiAdd}) exceeds remaining balance due (₹${remainingDue}).`,
+      };
+    }
+
+    if (sess && existingCash + existingUpi > 0) {
+      await ensurePriorSessionTransactions(client, sess);
+    }
+
+    const totalCash = existingCash + cashAdd;
+    const totalUpi = existingUpi + upiAdd;
+    const totalPaid = totalCash + totalUpi;
+    const computedUdhar = Math.max(0, params.finalTotal - totalPaid);
+
     let paymentStatus: "Paid" | "Partially Paid" | "Unpaid" = "Paid";
     let isPaid = 1;
 
-    if (params.udharAmount > 0) {
+    if (computedUdhar > 0) {
       if (totalPaid > 0) {
         paymentStatus = "Partially Paid";
         isPaid = 0;
@@ -1535,70 +1862,92 @@ export async function collectFloorPayment(params: {
     }
 
     let paymentMethod = "cash";
-    if (params.cashReceived > 0 && params.upiReceived > 0) {
+    if (totalCash > 0 && totalUpi > 0) {
       paymentMethod = "split";
-    } else if (params.upiReceived > 0) {
+    } else if (totalUpi > 0) {
       paymentMethod = "upi";
-    } else if (params.cashReceived > 0) {
+    } else if (totalCash > 0) {
       paymentMethod = "cash";
-    } else if (params.udharAmount > 0) {
+    } else if (computedUdhar > 0) {
       paymentMethod = "udhar";
     }
 
-    // 1. Update session to completed
-    await client.execute({
-      sql: `UPDATE sessions 
-            SET status = 'completed',
-                ended_at = datetime('now'),
-                final_total = ?,
-                loser_name = ?,
-                discount_amount = ?,
-                discount_reason = ?,
-                cash_paid = ?,
-                upi_paid = ?,
-                udhar_amount = ?,
-                upi_reference = ?,
-                paid = ?,
-                payment_status = ?,
-                payment_method = ?,
-                updated_at = datetime('now')
-            WHERE id = ?`,
-      args: [
-        params.finalTotal,
-        params.loserName?.trim() || null,
-        params.discountAmount || 0,
-        params.discountReason || null,
-        params.cashReceived,
-        params.upiReceived,
-        params.udharAmount,
-        params.upiReference || null,
-        isPaid,
-        paymentStatus,
-        paymentMethod,
-        params.sessionId,
-      ],
-    });
+    const nowIso = new Date().toISOString();
+    const statements: { sql: string; args: any[] }[] = [
+      {
+        sql: `UPDATE sessions 
+              SET status = 'completed',
+                  ended_at = ?,
+                  final_total = ?,
+                  loser_name = ?,
+                  discount_amount = ?,
+                  discount_reason = ?,
+                  cash_paid = ?,
+                  upi_paid = ?,
+                  udhar_amount = ?,
+                  upi_reference = COALESCE(?, upi_reference),
+                  paid = ?,
+                  payment_status = ?,
+                  payment_method = ?,
+                  updated_at = datetime('now')
+              WHERE id = ?`,
+        args: [
+          nowIso,
+          params.finalTotal,
+          params.loserName?.trim() || null,
+          params.discountAmount || 0,
+          params.discountReason || null,
+          totalCash,
+          totalUpi,
+          computedUdhar,
+          params.upiReference?.trim() || null,
+          isPaid,
+          paymentStatus,
+          paymentMethod,
+          params.sessionId,
+        ],
+      },
+      {
+        sql: `UPDATE club_tables 
+              SET status = 'available',
+                  current_player = NULL,
+                  current_phone = NULL,
+                  player_count = 2,
+                  game_type = NULL,
+                  session_started_at = NULL,
+                  scheduled_end_at = NULL,
+                  duration_choice = NULL,
+                  current_session_id = NULL,
+                  notes = NULL,
+                  updated_at = datetime('now')
+              WHERE id = ?`,
+        args: [params.tableId],
+      },
+    ];
 
-    // 2. Free Table
-    await client.execute({
-      sql: `UPDATE club_tables 
-            SET status = 'available',
-                current_player = NULL,
-                current_phone = NULL,
-                player_count = 2,
-                game_type = NULL,
-                session_started_at = NULL,
-                scheduled_end_at = NULL,
-                duration_choice = NULL,
-                current_session_id = NULL,
-                notes = NULL,
-                updated_at = datetime('now')
-            WHERE id = ?`,
-      args: [params.tableId],
-    });
+    if (cashAdd + upiAdd > 0) {
+      const txMethod = cashAdd > 0 && upiAdd > 0 ? "split" : upiAdd > 0 ? "upi" : "cash";
+      statements.push({
+        sql: `INSERT INTO payment_transactions (
+                id, session_id, transaction_type, amount, cash_amount, upi_amount,
+                payment_method, upi_reference, notes, recorded_by, recorded_at
+              ) VALUES (?, ?, 'settlement', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          `tx_settle_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          params.sessionId,
+          cashAdd + upiAdd,
+          cashAdd,
+          upiAdd,
+          txMethod,
+          params.upiReference?.trim() || null,
+          params.loserName?.trim() ? `Frame payer: ${params.loserName.trim()}` : "Session settlement",
+          params.managerName || "manager",
+          nowIso,
+        ],
+      });
+    }
 
-    // 3. Audit Log
-    await client.execute({
+    statements.push({
       sql: `INSERT INTO audit_logs (id, action, role, target_id, details) VALUES (?, ?, ?, ?, ?)`,
       args: [
         `audit_${Date.now()}`,
@@ -1608,15 +1957,19 @@ export async function collectFloorPayment(params: {
         JSON.stringify({
           sessionId: params.sessionId,
           finalTotal: params.finalTotal,
-          cash: params.cashReceived,
-          upi: params.upiReceived,
-          udhar: params.udharAmount,
+          cash: cashAdd,
+          upi: upiAdd,
+          totalCash,
+          totalUpi,
+          udhar: computedUdhar,
           method: paymentMethod,
           status: paymentStatus,
           manager: params.managerName || "manager",
         }),
       ],
     });
+
+    await client.batch(statements, "write");
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("levelup_floor_update"));
@@ -1630,6 +1983,281 @@ export async function collectFloorPayment(params: {
     return { success: true };
   } catch (err) {
     console.error("Failed to collect floor payment:", err);
+    return { success: false, error: String(err) };
+  }
+}
+
+/** 20b. Settle Remaining Payment / Udhar on an Existing Session Safely (Never Touches Active Tables) */
+export async function settleSessionPayment(params: {
+  sessionId: string;
+  cashReceived: number;
+  upiReceived: number;
+  upiReference?: string;
+  managerName?: string;
+}): Promise<{ success: boolean; error?: string }> {
+  try {
+    const cashAdd = Math.max(0, Number(params.cashReceived) || 0);
+    const upiAdd = Math.max(0, Number(params.upiReceived) || 0);
+    const payTotal = cashAdd + upiAdd;
+    if (payTotal <= 0) {
+      return { success: false, error: "Please enter a payment amount greater than ₹0." };
+    }
+
+    const client = getTursoClient();
+    const res = await client.execute({
+      sql: "SELECT * FROM sessions WHERE id = ? AND status != 'voided'",
+      args: [params.sessionId],
+    });
+    if (!res.rows || res.rows.length === 0) {
+      return { success: false, error: "Session record not found." };
+    }
+
+    const sess: any = res.rows[0];
+    const finalTotal = Number(sess.final_total || 0);
+    const existingCash = Number(sess.cash_paid || 0);
+    const existingUpi = Number(sess.upi_paid || 0);
+    const remainingDue = Number(
+      sess.udhar_amount != null && Number(sess.udhar_amount) > 0
+        ? sess.udhar_amount
+        : Math.max(0, finalTotal - existingCash - existingUpi)
+    );
+
+    if (payTotal > remainingDue + 0.01) {
+      return {
+        success: false,
+        error: `Payment (₹${payTotal}) exceeds remaining Udhar balance of ₹${remainingDue}.`,
+      };
+    }
+
+    await ensurePriorSessionTransactions(client, sess);
+
+    const newCash = existingCash + cashAdd;
+    const newUpi = existingUpi + upiAdd;
+    const newUdhar = Math.max(0, remainingDue - payTotal);
+    const isNowPaid = newUdhar === 0 ? 1 : 0;
+    const newStatus = isNowPaid ? "Paid" : "Partially Paid";
+    const paymentMethod = newCash > 0 && newUpi > 0 ? "split" : newUpi > 0 ? "upi" : "cash";
+    const txMethod = cashAdd > 0 && upiAdd > 0 ? "split" : upiAdd > 0 ? "upi" : "cash";
+    const nowIso = new Date().toISOString();
+
+    await client.batch(
+      [
+        {
+          sql: `INSERT INTO payment_transactions (
+                  id, session_id, transaction_type, amount, cash_amount, upi_amount,
+                  payment_method, upi_reference, notes, recorded_by, recorded_at
+                ) VALUES (?, ?, 'udhar_collection', ?, ?, ?, ?, ?, 'Remaining balance / Udhar settlement', ?, ?)`,
+          args: [
+            `tx_udhar_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+            params.sessionId,
+            payTotal,
+            cashAdd,
+            upiAdd,
+            txMethod,
+            params.upiReference?.trim() || null,
+            params.managerName || "manager",
+            nowIso,
+          ],
+        },
+        {
+          sql: `UPDATE sessions
+                SET paid = ?,
+                    payment_status = ?,
+                    payment_method = ?,
+                    cash_paid = ?,
+                    upi_paid = ?,
+                    udhar_amount = ?,
+                    upi_reference = COALESCE(?, upi_reference),
+                    updated_at = datetime('now')
+                WHERE id = ?`,
+          args: [
+            isNowPaid,
+            newStatus,
+            paymentMethod,
+            newCash,
+            newUpi,
+            newUdhar,
+            params.upiReference?.trim() || null,
+            params.sessionId,
+          ],
+        },
+        {
+          sql: `INSERT INTO audit_logs (id, action, role, target_id, details) VALUES (?, ?, ?, ?, ?)`,
+          args: [
+            `audit_udhar_sess_${Date.now()}`,
+            "COLLECT_UDHAR",
+            "staff",
+            params.sessionId,
+            JSON.stringify({
+              sessionId: params.sessionId,
+              customer: sess.customer_name,
+              amountCollected: payTotal,
+              cash: cashAdd,
+              upi: upiAdd,
+              remainingUdhar: newUdhar,
+              manager: params.managerName || "manager",
+              timestamp: nowIso,
+            }),
+          ],
+        },
+      ],
+      "write"
+    );
+
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("levelup_floor_update"));
+      try {
+        const bc = new BroadcastChannel("levelup_floor_sync");
+        bc.postMessage({ type: "floor_update", action: "settle_udhar" });
+        bc.close();
+      } catch (e) {}
+    }
+
+    return { success: true };
+  } catch (err) {
+    console.error("Failed to settle session payment:", err);
+    return { success: false, error: String(err) };
+  }
+}
+
+/** 20c. Refund or Cancel Session With Refund Tracking */
+export async function refundSessionPayment(params: {
+  sessionId: string;
+  refundAmount: number;
+  paymentMethod: "cash" | "upi";
+  cancelSession?: boolean;
+  reason?: string;
+  managerName?: string;
+}): Promise<{ success: boolean; error?: string }> {
+  try {
+    const refAmt = Number(params.refundAmount);
+    if (isNaN(refAmt) || refAmt <= 0) {
+      return { success: false, error: "Refund amount must be greater than ₹0." };
+    }
+
+    const client = getTursoClient();
+    const res = await client.execute({
+      sql: "SELECT * FROM sessions WHERE id = ? AND status != 'voided'",
+      args: [params.sessionId],
+    });
+    if (!res.rows || res.rows.length === 0) {
+      return { success: false, error: "Session not found or already voided." };
+    }
+
+    const sess: any = res.rows[0];
+    const existingCash = Number(sess.cash_paid || 0);
+    const existingUpi = Number(sess.upi_paid || 0);
+    const maxRefund = existingCash + existingUpi;
+
+    if (refAmt > maxRefund + 0.01) {
+      return {
+        success: false,
+        error: `Refund (₹${refAmt}) cannot exceed total collected amount (₹${maxRefund}).`,
+      };
+    }
+
+    await ensurePriorSessionTransactions(client, sess);
+
+    let refCash = 0;
+    let refUpi = 0;
+    if (params.paymentMethod === "cash") {
+      refCash = Math.min(refAmt, existingCash);
+      refUpi = Math.max(0, refAmt - refCash);
+    } else {
+      refUpi = Math.min(refAmt, existingUpi);
+      refCash = Math.max(0, refAmt - refUpi);
+    }
+
+    const newCash = Math.max(0, existingCash - refCash);
+    const newUpi = Math.max(0, existingUpi - refUpi);
+    const newPaidTotal = newCash + newUpi;
+    const finalTotal = Number(sess.final_total || 0);
+    const nowIso = new Date().toISOString();
+
+    const newStatus = params.cancelSession ? "voided" : String(sess.status);
+    const newPaymentStatus: "Paid" | "Partially Paid" | "Unpaid" =
+      newPaidTotal <= 0 ? "Unpaid" : newPaidTotal >= finalTotal ? "Paid" : "Partially Paid";
+    const newUdhar = params.cancelSession ? 0 : Math.max(0, finalTotal - newPaidTotal);
+
+    const statements: { sql: string; args: any[] }[] = [
+      {
+        sql: `INSERT INTO payment_transactions (
+                id, session_id, transaction_type, amount, cash_amount, upi_amount,
+                payment_method, notes, recorded_by, recorded_at
+              ) VALUES (?, ?, 'refund', ?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          `tx_refund_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          params.sessionId,
+          -refAmt,
+          -refCash,
+          -refUpi,
+          params.paymentMethod,
+          params.reason?.trim() || (params.cancelSession ? "Cancelled booking refund" : "Partial refund"),
+          params.managerName || "owner",
+          nowIso,
+        ],
+      },
+      {
+        sql: `UPDATE sessions
+              SET status = ?,
+                  cash_paid = ?,
+                  upi_paid = ?,
+                  udhar_amount = ?,
+                  paid = ?,
+                  payment_status = ?,
+                  updated_at = datetime('now')
+              WHERE id = ?`,
+        args: [
+          newStatus,
+          newCash,
+          newUpi,
+          newUdhar,
+          newPaidTotal >= finalTotal && !params.cancelSession ? 1 : 0,
+          newPaymentStatus,
+          params.sessionId,
+        ],
+      },
+    ];
+
+    if (params.cancelSession && sess.table_id && sess.status === "active") {
+      statements.push({
+        sql: `UPDATE club_tables
+              SET status = 'available', current_player = NULL, current_phone = NULL,
+                  player_count = 2, game_type = NULL, session_started_at = NULL,
+                  scheduled_end_at = NULL, duration_choice = NULL, current_session_id = NULL,
+                  notes = NULL, updated_at = datetime('now')
+              WHERE id = ? AND current_session_id = ?`,
+        args: [sess.table_id, params.sessionId],
+      });
+    }
+
+    statements.push({
+      sql: `INSERT INTO audit_logs (id, action, role, target_id, details) VALUES (?, ?, ?, ?, ?)`,
+      args: [
+        `audit_refund_${Date.now()}`,
+        "REFUND_PAYMENT",
+        "owner",
+        params.sessionId,
+        JSON.stringify({
+          sessionId: params.sessionId,
+          refundAmount: refAmt,
+          method: params.paymentMethod,
+          cancelled: Boolean(params.cancelSession),
+          reason: params.reason || "Refund issued",
+          manager: params.managerName || "owner",
+          timestamp: nowIso,
+        }),
+      ],
+    });
+
+    await client.batch(statements, "write");
+
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("levelup_floor_update"));
+    }
+    return { success: true };
+  } catch (err) {
+    console.error("Failed to refund session payment:", err);
     return { success: false, error: String(err) };
   }
 }
@@ -1714,8 +2342,12 @@ export async function voidOrDeleteSession(params: {
       args: [params.tableId],
     });
 
-    // 2. Permanently remove session items and session record
+    // 2. Permanently remove session items, payment transactions, and session record
     try {
+      await client.execute({
+        sql: "DELETE FROM payment_transactions WHERE session_id = ?",
+        args: [params.sessionId],
+      });
       await client.execute({
         sql: "DELETE FROM session_items WHERE session_id = ?",
         args: [params.sessionId],
@@ -1806,6 +2438,7 @@ export async function deleteCustomerRecord(params: {
       const sId = String(r.id);
       const tId = String(r.table_id);
 
+      await client.execute({ sql: "DELETE FROM payment_transactions WHERE session_id = ?", args: [sId] });
       await client.execute({ sql: "DELETE FROM session_items WHERE session_id = ?", args: [sId] });
       await client.execute({ sql: "DELETE FROM sessions WHERE id = ?", args: [sId] });
 
@@ -1866,17 +2499,18 @@ export async function settleCustomerUdhar(params: {
 
     // 1. Fetch unpaid or partial sessions for this customer
     const res = await client.execute({
-      sql: `SELECT id, final_total, cash_paid, upi_paid, udhar_amount, status
+      sql: `SELECT id, final_total, cash_paid, upi_paid, udhar_amount, started_at, ended_at, upi_reference, created_by, status
             FROM sessions
             WHERE (customer_name = ? OR (customer_phone IS NOT NULL AND customer_phone != '' AND customer_phone = ?))
               AND (paid = 0 OR udhar_amount > 0)
-              AND status != 'voided'
+              AND status = 'completed'
             ORDER BY started_at ASC`,
       args: [params.customerName, params.customerPhone || params.customerName],
     });
 
     let remainingToApply = params.amountCollected;
     let totalSettled = 0;
+    const nowIso = new Date().toISOString();
 
     for (const row of res.rows as any[]) {
       if (remainingToApply <= 0) break;
@@ -1888,35 +2522,63 @@ export async function settleCustomerUdhar(params: {
 
       if (existingUdhar <= 0) continue;
 
+      await ensurePriorSessionTransactions(client, row);
+
       const applyAmt = Math.min(remainingToApply, existingUdhar);
       const newUdhar = Math.max(0, existingUdhar - applyAmt);
       const isNowPaid = newUdhar === 0 ? 1 : 0;
       const newStatus = isNowPaid ? "Paid" : "Partially Paid";
-      const newCash = params.paymentMethod === "cash" ? existingCash + applyAmt : existingCash;
-      const newUpi = params.paymentMethod === "upi" ? existingUpi + applyAmt : existingUpi;
+      const cashAdd = params.paymentMethod === "cash" ? applyAmt : 0;
+      const upiAdd = params.paymentMethod === "upi" ? applyAmt : 0;
+      const newCash = existingCash + cashAdd;
+      const newUpi = existingUpi + upiAdd;
+      const newMethod = newCash > 0 && newUpi > 0 ? "split" : newUpi > 0 ? "upi" : "cash";
 
-      await client.execute({
-        sql: `UPDATE sessions
-              SET paid = ?,
-                  payment_status = ?,
-                  payment_method = ?,
-                  cash_paid = ?,
-                  upi_paid = ?,
-                  udhar_amount = ?,
-                  upi_reference = COALESCE(?, upi_reference),
-                  updated_at = datetime('now')
-              WHERE id = ?`,
-        args: [
-          isNowPaid,
-          newStatus,
-          params.paymentMethod,
-          newCash,
-          newUpi,
-          newUdhar,
-          params.upiReference || null,
-          sessId,
+      await client.batch(
+        [
+          {
+            sql: `INSERT INTO payment_transactions (
+                    id, session_id, transaction_type, amount, cash_amount, upi_amount,
+                    payment_method, upi_reference, notes, recorded_by, recorded_at
+                  ) VALUES (?, ?, 'udhar_collection', ?, ?, ?, ?, ?, ?, ?, ?)`,
+            args: [
+              `tx_udhar_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+              sessId,
+              applyAmt,
+              cashAdd,
+              upiAdd,
+              params.paymentMethod,
+              params.upiReference || null,
+              `Udhar settlement (${params.customerName})`,
+              params.managerName || "manager",
+              nowIso,
+            ],
+          },
+          {
+            sql: `UPDATE sessions
+                  SET paid = ?,
+                      payment_status = ?,
+                      payment_method = ?,
+                      cash_paid = ?,
+                      upi_paid = ?,
+                      udhar_amount = ?,
+                      upi_reference = COALESCE(?, upi_reference),
+                      updated_at = datetime('now')
+                  WHERE id = ?`,
+            args: [
+              isNowPaid,
+              newStatus,
+              newMethod,
+              newCash,
+              newUpi,
+              newUdhar,
+              params.upiReference || null,
+              sessId,
+            ],
+          },
         ],
-      });
+        "write"
+      );
 
       remainingToApply -= applyAmt;
       totalSettled += applyAmt;
@@ -2055,6 +2717,28 @@ export async function createCafeQuickOrder(params: {
       });
     }
 
+    // Insert payment transaction if cash or UPI was collected immediately
+    const cafeCollected = (params.cashPaid || 0) + (params.upiPaid || 0);
+    if (cafeCollected > 0) {
+      await client.execute({
+        sql: `INSERT INTO payment_transactions (
+                id, session_id, transaction_type, amount, cash_amount, upi_amount,
+                payment_method, upi_reference, notes, recorded_by, recorded_at
+              ) VALUES (?, ?, 'cafe', ?, ?, ?, ?, ?, 'Cafe counter sale', ?, ?)`,
+        args: [
+          `tx_cafe_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          sessionId,
+          cafeCollected,
+          params.cashPaid || 0,
+          params.upiPaid || 0,
+          params.paymentMethod,
+          params.upiReference || null,
+          params.managerName || "manager",
+          nowIso,
+        ],
+      });
+    }
+
     // Audit log
     await client.execute({
       sql: `INSERT INTO audit_logs (id, action, role, details) VALUES (?, ?, ?, ?)`,
@@ -2095,9 +2779,10 @@ export async function getUdharDebtors(): Promise<UdharDebtor[]> {
     const client = getTursoClient();
     const res = await client.execute(`
       SELECT id, table_name, table_kind, game_type, customer_name, customer_phone,
-             final_total, udhar_amount, started_at, notes, payment_status, paid, payment_method
+             final_total, cash_paid, upi_paid, udhar_amount, started_at, notes, payment_status, paid, payment_method
       FROM sessions
-      WHERE status != 'voided' AND (paid = 0 OR payment_status != 'Paid' OR (udhar_amount > 0 AND payment_status != 'Paid'))
+      WHERE status = 'completed'
+        AND (paid = 0 OR payment_status != 'Paid' OR COALESCE(udhar_amount, 0) > 0)
       ORDER BY started_at DESC
     `);
 
@@ -2108,7 +2793,12 @@ export async function getUdharDebtors(): Promise<UdharDebtor[]> {
       const phone = r.customer_phone && String(r.customer_phone) !== "null" ? String(r.customer_phone).trim() : undefined;
       const key = phone ? `${name.toLowerCase()}_${phone}` : name.toLowerCase();
       const amount = Number(r.final_total || 0);
-      const udharAmt = Number(r.udhar_amount != null && Number(r.udhar_amount) > 0 ? r.udhar_amount : (!r.paid ? amount : 0));
+      const alreadyPaid = Number(r.cash_paid || 0) + Number(r.upi_paid || 0);
+      const udharAmt = Number(
+        r.udhar_amount != null && Number(r.udhar_amount) > 0
+          ? r.udhar_amount
+          : (!r.paid ? Math.max(0, amount - alreadyPaid) : 0)
+      );
 
       if (udharAmt <= 0) continue;
 
@@ -2146,6 +2836,389 @@ export async function getUdharDebtors(): Promise<UdharDebtor[]> {
   } catch (err) {
     console.error("Failed to get udhar debtors:", err);
     return [];
+  }
+}
+
+/** 24. Comprehensive Financial Report & Day-Wise Ledger (Database-Level Filtering in Club Timezone) */
+export async function getFinancialReport(params: {
+  startDate: string;
+  endDate: string;
+}): Promise<FinancialReportResult> {
+  const { startDate, endDate } = params;
+  const empty: FinancialReportResult = {
+    startDate,
+    endDate,
+    timezone: CLUB_TIMEZONE,
+    totalRevenue: 0,
+    cashCollected: 0,
+    digitalCollected: 0,
+    totalRefunds: 0,
+    totalExpenses: 0,
+    netProfit: 0,
+    totalBilled: 0,
+    pendingUdharInRange: 0,
+    bookingsCount: 0,
+    transactionCount: 0,
+    dailyBreakdown: [],
+    categoryBreakdown: {
+      Royal: { count: 0, billed: 0, collected: 0 },
+      Snooker: { count: 0, billed: 0, collected: 0 },
+      Pool: { count: 0, billed: 0, collected: 0 },
+    },
+    transactions: [],
+    expenses: [],
+    sessions: [],
+  };
+
+  if (!startDate || !endDate || startDate > endDate) {
+    return empty;
+  }
+
+  try {
+    const client = getTursoClient();
+
+    // 1. Query actual payment transactions in the inclusive IST date range
+    //    Exclude 'void' entries and voided sessions that lack refund records
+    // 2. Query legacy sessions without payment_transactions (collected or started in range)
+    // 3. Query sessions with payment_transactions started in range (for bookings/category/udhar breakdown)
+    // 4. Query expenses directly in [startDate, endDate]
+    const [txRes, legacySessRes, trackedSessRes, expRes] = await Promise.all([
+      client.execute({
+        sql: `SELECT pt.*, s.table_name, s.table_kind, s.game_type, s.customer_name, s.loser_name,
+                     s.customer_phone, s.final_total, s.status as session_status
+              FROM payment_transactions pt
+              LEFT JOIN sessions s ON pt.session_id = s.id
+              WHERE date(pt.recorded_at, '+330 minutes') >= ?
+                AND date(pt.recorded_at, '+330 minutes') <= ?
+                AND pt.transaction_type != 'void'
+                AND (
+                  s.id IS NULL
+                  OR s.status != 'voided'
+                  OR EXISTS (
+                    SELECT 1 FROM payment_transactions pt2
+                    WHERE pt2.session_id = pt.session_id AND pt2.transaction_type = 'refund'
+                  )
+                )
+              ORDER BY pt.recorded_at DESC`,
+        args: [startDate, endDate],
+      }),
+      client.execute({
+        sql: `SELECT * FROM sessions s
+              WHERE s.status != 'voided'
+                AND NOT EXISTS (SELECT 1 FROM payment_transactions pt WHERE pt.session_id = s.id)
+                AND (
+                  (
+                    (COALESCE(s.cash_paid, 0) + COALESCE(s.upi_paid, 0)) > 0
+                    AND date(COALESCE(s.ended_at, s.started_at), '+330 minutes') >= ?
+                    AND date(COALESCE(s.ended_at, s.started_at), '+330 minutes') <= ?
+                  )
+                  OR (
+                    date(s.started_at, '+330 minutes') >= ?
+                    AND date(s.started_at, '+330 minutes') <= ?
+                  )
+                )
+              ORDER BY s.started_at DESC`,
+        args: [startDate, endDate, startDate, endDate],
+      }),
+      client.execute({
+        sql: `SELECT * FROM sessions s
+              WHERE s.status != 'voided'
+                AND EXISTS (SELECT 1 FROM payment_transactions pt WHERE pt.session_id = s.id)
+                AND date(s.started_at, '+330 minutes') >= ?
+                AND date(s.started_at, '+330 minutes') <= ?
+              ORDER BY s.started_at DESC`,
+        args: [startDate, endDate],
+      }),
+      client.execute({
+        sql: `SELECT * FROM expenses
+              WHERE date(expense_date) >= ? AND date(expense_date) <= ?
+              ORDER BY expense_date DESC, created_at DESC`,
+        args: [startDate, endDate],
+      }),
+    ]);
+
+    const dailyMap = new Map<string, DailyFinancialSummary>();
+    const ensureDay = (dateKey: string): DailyFinancialSummary => {
+      if (!dailyMap.has(dateKey)) {
+        dailyMap.set(dateKey, {
+          date: dateKey,
+          revenue: 0,
+          cashRevenue: 0,
+          digitalRevenue: 0,
+          refunds: 0,
+          expenses: 0,
+          netProfit: 0,
+          bookingsCount: 0,
+          transactionCount: 0,
+          expenseCount: 0,
+        });
+      }
+      return dailyMap.get(dateKey)!;
+    };
+
+    // Pre-seed calendar days when range is <= 62 days so zero-activity days appear cleanly in daily view
+    const calendarDays = enumerateDateRange(startDate, endDate, 62);
+    if (calendarDays.length > 0) {
+      for (const d of calendarDays) {
+        ensureDay(d);
+      }
+    }
+
+    const transactions: PaymentTransaction[] = [];
+    let totalRevenue = 0;
+    let cashCollected = 0;
+    let digitalCollected = 0;
+    let totalRefunds = 0;
+    const collectedBySessionId = new Map<string, number>();
+
+    // A. Process recorded payment_transactions in range
+    for (const r of txRes.rows as any[]) {
+      const recAt = String(r.recorded_at);
+      const dayKey = toClubDateStr(recAt);
+      if (dayKey < startDate || dayKey > endDate) continue;
+
+      const amt = Number(r.amount || 0);
+      const cashAmt = Number(r.cash_amount || 0);
+      const upiAmt = Number(r.upi_amount || 0);
+      const txType = String(r.transaction_type) as PaymentTransaction["transaction_type"];
+      const sessId = String(r.session_id);
+
+      const tx: PaymentTransaction = {
+        id: String(r.id),
+        session_id: sessId,
+        transaction_type: txType,
+        amount: amt,
+        cash_amount: cashAmt,
+        upi_amount: upiAmt,
+        payment_method: String(r.payment_method || "cash"),
+        upi_reference: r.upi_reference ? String(r.upi_reference) : undefined,
+        notes: r.notes ? String(r.notes) : undefined,
+        recorded_by: String(r.recorded_by || "manager"),
+        recorded_at: recAt,
+        table_name: r.table_name ? String(r.table_name) : undefined,
+        table_kind: r.table_kind ? String(r.table_kind) : undefined,
+        game_type: r.game_type ? String(r.game_type) : undefined,
+        customer_name: r.customer_name ? String(r.customer_name) : undefined,
+        loser_name: r.loser_name ? String(r.loser_name) : undefined,
+        customer_phone: r.customer_phone ? String(r.customer_phone) : undefined,
+        session_total: r.final_total != null ? Number(r.final_total) : undefined,
+      };
+      transactions.push(tx);
+
+      const dayRow = ensureDay(dayKey);
+      dayRow.revenue += amt;
+      dayRow.cashRevenue += cashAmt;
+      dayRow.digitalRevenue += upiAmt;
+      dayRow.transactionCount += 1;
+      if (txType === "refund" || amt < 0) {
+        const refVal = Math.abs(amt);
+        dayRow.refunds += refVal;
+        totalRefunds += refVal;
+      }
+
+      totalRevenue += amt;
+      cashCollected += cashAmt;
+      digitalCollected += upiAmt;
+      collectedBySessionId.set(sessId, (collectedBySessionId.get(sessId) || 0) + amt);
+    }
+
+    // B. Process legacy sessions without payment_transactions (preserve historical financial records untouched)
+    const sessionsMap = new Map<string, SessionRow>();
+
+    const mapSessionRow = (s: any): SessionRow => {
+      const start = new Date(String(s.started_at));
+      const end = s.ended_at ? new Date(String(s.ended_at)) : new Date();
+      const diffMins = Math.max(1, Math.round((end.getTime() - start.getTime()) / 60000));
+      const hours = Math.floor(diffMins / 60);
+      const mins = diffMins % 60;
+      return {
+        id: String(s.id),
+        table_id: String(s.table_id || "table"),
+        table: String(s.table_name || "Arena Table"),
+        table_kind: (s.table_kind as any) || "Snooker",
+        game_type: s.game_type ? String(s.game_type) : undefined,
+        player: String(s.customer_name || "Walk-in Player"),
+        phone: s.customer_phone && String(s.customer_phone) !== "null" ? String(s.customer_phone) : undefined,
+        player_count: s.player_count != null ? Number(s.player_count) : undefined,
+        loser_name: s.loser_name ? String(s.loser_name) : undefined,
+        extra_player_fee: s.extra_player_fee != null ? Number(s.extra_player_fee) : 0,
+        hourly_rate: Number(s.hourly_rate || 0),
+        rate_snapshot: Number(s.rate_snapshot || s.hourly_rate || 0),
+        started_at: String(s.started_at),
+        ended_at: s.ended_at ? String(s.ended_at) : undefined,
+        duration: hours > 0 ? `${hours}h ${mins}m` : `${mins}m`,
+        duration_minutes: Number(s.duration_minutes || diffMins),
+        table_amount: Number(s.table_amount || 0),
+        items_amount: Number(s.items_amount || 0),
+        discount_amount: Number(s.discount_amount || 0),
+        discount_reason: s.discount_reason ? String(s.discount_reason) : undefined,
+        amount: Number(s.final_total || 0),
+        paid: Boolean(s.paid),
+        payment_status: (s.payment_status as SessionRow["payment_status"]) || (s.paid ? "Paid" : "Unpaid"),
+        payment_method: s.payment_method || "cash",
+        created_by: String(s.created_by || "manager"),
+        status: (s.status as SessionRow["status"]) || "active",
+        cash_paid: s.cash_paid != null ? Number(s.cash_paid) : 0,
+        upi_paid: s.upi_paid != null ? Number(s.upi_paid) : 0,
+        udhar_amount: s.udhar_amount != null ? Number(s.udhar_amount) : 0,
+        upi_reference: s.upi_reference ? String(s.upi_reference) : undefined,
+      };
+    };
+
+    for (const r of legacySessRes.rows as any[]) {
+      const sess = mapSessionRow(r);
+      const cashAmt = Number(r.cash_paid || 0);
+      const upiAmt = Number(r.upi_paid || 0);
+      const collectedAmt = cashAmt + upiAmt;
+      const startDay = toClubDateStr(String(r.started_at));
+      const payTimestamp = String(r.ended_at || r.started_at);
+      const payDay = toClubDateStr(payTimestamp);
+
+      if (startDay >= startDate && startDay <= endDate) {
+        sessionsMap.set(sess.id, sess);
+      }
+
+      if (collectedAmt > 0 && payDay >= startDate && payDay <= endDate) {
+        const dayRow = ensureDay(payDay);
+        dayRow.revenue += collectedAmt;
+        dayRow.cashRevenue += cashAmt;
+        dayRow.digitalRevenue += upiAmt;
+        dayRow.transactionCount += 1;
+
+        totalRevenue += collectedAmt;
+        cashCollected += cashAmt;
+        digitalCollected += upiAmt;
+        collectedBySessionId.set(sess.id, collectedAmt);
+
+        transactions.push({
+          id: `legacy_${sess.id}`,
+          session_id: sess.id,
+          transaction_type: sess.table_kind === "Cafe" ? "cafe" : "settlement",
+          amount: collectedAmt,
+          cash_amount: cashAmt,
+          upi_amount: upiAmt,
+          payment_method: String(r.payment_method || (cashAmt > 0 && upiAmt > 0 ? "split" : upiAmt > 0 ? "upi" : "cash")),
+          upi_reference: sess.upi_reference,
+          notes: sess.loser_name ? `Frame payer: ${sess.loser_name}` : undefined,
+          recorded_by: sess.created_by || "manager",
+          recorded_at: payTimestamp,
+          table_name: sess.table,
+          table_kind: sess.table_kind,
+          game_type: sess.game_type,
+          customer_name: sess.player,
+          loser_name: sess.loser_name,
+          customer_phone: sess.phone,
+          session_total: sess.amount,
+          is_legacy_derived: true,
+        });
+      }
+    }
+
+    for (const r of trackedSessRes.rows as any[]) {
+      const sess = mapSessionRow(r);
+      const startDay = toClubDateStr(String(r.started_at));
+      if (startDay >= startDate && startDay <= endDate) {
+        sessionsMap.set(sess.id, sess);
+      }
+    }
+
+    const sessions = Array.from(sessionsMap.values()).sort(
+      (a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime()
+    );
+
+    const categoryBreakdown: Record<string, { count: number; billed: number; collected: number }> = {
+      Royal: { count: 0, billed: 0, collected: 0 },
+      Snooker: { count: 0, billed: 0, collected: 0 },
+      Pool: { count: 0, billed: 0, collected: 0 },
+    };
+
+    let totalBilled = 0;
+    let pendingUdharInRange = 0;
+
+    for (const s of sessions) {
+      const startDay = toClubDateStr(s.started_at);
+      const dayRow = ensureDay(startDay);
+      dayRow.bookingsCount += 1;
+
+      totalBilled += s.amount || 0;
+      const sessPaid = (s.cash_paid || 0) + (s.upi_paid || 0);
+      if (s.status === "completed" && !s.paid && s.amount > 0) {
+        const rem = s.udhar_amount != null && s.udhar_amount > 0 ? s.udhar_amount : Math.max(0, s.amount - sessPaid);
+        pendingUdharInRange += rem;
+      }
+
+      const k = s.table_kind || "Snooker";
+      if (!categoryBreakdown[k]) {
+        categoryBreakdown[k] = { count: 0, billed: 0, collected: 0 };
+      }
+      categoryBreakdown[k].count += 1;
+      categoryBreakdown[k].billed += s.amount || 0;
+      categoryBreakdown[k].collected += sessPaid;
+    }
+
+    // C. Process expenses in range
+    const expenses: Expense[] = [];
+    let totalExpenses = 0;
+    for (const r of expRes.rows as any[]) {
+      const expDate = String(r.expense_date).slice(0, 10);
+      if (expDate < startDate || expDate > endDate) continue;
+      const amt = Number(r.amount || 0);
+      totalExpenses += amt;
+
+      const dayRow = ensureDay(expDate);
+      dayRow.expenses += amt;
+      dayRow.expenseCount += 1;
+
+      expenses.push({
+        id: String(r.id),
+        title: String(r.title),
+        category: r.category as Expense["category"],
+        amount: amt,
+        expense_date: expDate,
+        payment_method: r.payment_method as Expense["payment_method"],
+        paid_to: String(r.paid_to),
+        notes: r.notes ? String(r.notes) : undefined,
+        receipt_url: r.receipt_url ? String(r.receipt_url) : undefined,
+        created_by: String(r.created_by || "owner"),
+        created_at: r.created_at ? String(r.created_at) : undefined,
+      });
+    }
+
+    // Compute Daily Net Profit and sort newest date first
+    const dailyBreakdown = Array.from(dailyMap.values())
+      .map((d) => ({
+        ...d,
+        netProfit: d.revenue - d.expenses,
+      }))
+      .sort((a, b) => b.date.localeCompare(a.date));
+
+    transactions.sort(
+      (a, b) => new Date(b.recorded_at).getTime() - new Date(a.recorded_at).getTime()
+    );
+
+    return {
+      startDate,
+      endDate,
+      timezone: CLUB_TIMEZONE,
+      totalRevenue,
+      cashCollected,
+      digitalCollected,
+      totalRefunds,
+      totalExpenses,
+      netProfit: totalRevenue - totalExpenses,
+      totalBilled,
+      pendingUdharInRange,
+      bookingsCount: sessions.length,
+      transactionCount: transactions.length,
+      dailyBreakdown,
+      categoryBreakdown,
+      transactions,
+      expenses,
+      sessions,
+    };
+  } catch (err) {
+    console.error("Failed to generate financial report:", err);
+    return empty;
   }
 }
 

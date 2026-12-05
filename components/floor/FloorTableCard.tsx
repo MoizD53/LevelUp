@@ -195,9 +195,13 @@ export function FloorTableCard({
             {/* 2. Rates beneath title */}
             <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4, fontFamily: "var(--font-mono)" }}>
               {isRoyal ? (
-                <>Std: ₹{royalStdRates.rate_30m} · RD: ₹{royalRDRates.rate_30m} · Safal: ₹{royalShuffleRates.rate_30m}</>
+                <>
+                  Std: ₹{royalStdRates.rate_30m}/{royalStdRates.slot1_mins || 30}m · RD: ₹{royalRDRates.rate_30m}/{royalRDRates.slot1_mins || 30}m · Safal: ₹{royalShuffleRates.rate_30m}/{royalShuffleRates.slot1_mins || 30}m
+                </>
               ) : isSnooker ? (
-                <>Std: ₹{snookerStdRates.rate_30m} · RD: ₹{snookerRDRates.rate_30m} · Safal: ₹{snookerShuffleRates.rate_30m}</>
+                <>
+                  Std: ₹{snookerStdRates.rate_30m}/{snookerStdRates.slot1_mins || 30}m · RD: ₹{snookerRDRates.rate_30m}/{snookerRDRates.slot1_mins || 30}m · Safal: ₹{snookerShuffleRates.rate_30m}/{snookerShuffleRates.slot1_mins || 30}m
+                </>
               ) : (
                 <>₹{poolRates.rate_30m}/{poolSlot1}m · ₹{poolRates.rate_60m}/{poolSlot2}m</>
               )}
@@ -493,7 +497,7 @@ export function FloorTableCard({
 
               {/* Duration Booked & Accrued Bill */}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, color: "var(--text-secondary)" }}>
-                <span>Booked: {table.duration_choice || "30m"}{hasGameCategories && table.game_type ? ` · ${table.game_type}` : ""}{table.player_count && table.player_count > 2 ? ` · ${table.player_count}P` : ""}</span>
+                <span>Booked: {totalDurationMins}m{hasGameCategories && table.game_type ? ` · ${table.game_type}` : ""}{table.player_count && table.player_count > 2 ? ` · ${table.player_count}P` : ""}</span>
                 <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-primary)", fontFamily: "var(--font-mono)" }}>
                   Bill: ₹{table.bill || 0}
                 </span>

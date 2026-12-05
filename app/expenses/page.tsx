@@ -28,6 +28,7 @@ import {
   updateExpense,
   deleteExpense,
 } from "@/lib/turso/service";
+import { getClubTodayStr } from "@/lib/timezone";
 import type { Expense, ExpenseCategory } from "@/lib/types";
 
 const CATEGORIES: ExpenseCategory[] = [
@@ -70,7 +71,7 @@ export default function ExpensesPage() {
   const [formTitle, setFormTitle] = useState("");
   const [formCategory, setFormCategory] = useState<ExpenseCategory>("Other");
   const [formAmount, setFormAmount] = useState<string>("");
-  const [formDate, setFormDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [formDate, setFormDate] = useState<string>(getClubTodayStr());
   const [formMethod, setFormMethod] = useState<Expense["payment_method"]>("cash");
   const [formPaidTo, setFormPaidTo] = useState("");
   const [formNotes, setFormNotes] = useState("");
@@ -84,7 +85,7 @@ export default function ExpensesPage() {
   const loadExpensesData = async () => {
     setLoading(true);
     try {
-      const data = await getExpenses();
+      const data = await getExpenses(undefined, undefined, undefined, 1000);
       setExpenses(data);
     } catch (err) {
       console.error("Failed to load expenses:", err);
@@ -102,7 +103,7 @@ export default function ExpensesPage() {
 
   // Filtered Expense Records
   const filteredExpenses = useMemo(() => {
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = getClubTodayStr();
     const monthStr = todayStr.slice(0, 7);
 
     return expenses.filter((e) => {
@@ -133,7 +134,7 @@ export default function ExpensesPage() {
   }, [expenses, activeTab, categoryFilter, dateFilter, searchQuery]);
 
   // Aggregate Calculations
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = getClubTodayStr();
   const currentMonthPrefix = todayStr.slice(0, 7);
 
   const todayTotal = useMemo(() => {
@@ -165,7 +166,7 @@ export default function ExpensesPage() {
     setFormTitle("");
     setFormCategory("Other");
     setFormAmount("");
-    setFormDate(new Date().toISOString().slice(0, 10));
+    setFormDate(getClubTodayStr());
     setFormMethod("cash");
     setFormPaidTo("");
     setFormNotes("");

@@ -29,6 +29,9 @@ export interface ClubTable {
   elapsed?: string;
   bill?: number;
   table_amount?: number;
+  cash_paid?: number;
+  upi_paid?: number;
+  udhar_amount?: number;
   notes?: string;
   items_count?: number;
   scheduled_end_at?: string;
@@ -204,4 +207,79 @@ export interface UdharDebtor {
     udharAmount: number;
     notes?: string;
   }[];
+}
+
+export interface ClubSettings {
+  id: string;
+  opening_time: string; // HH:MM (24h)
+  closing_time: string; // HH:MM (24h), supports overnight if closing_time < opening_time
+  allow_overnight: boolean;
+  timezone: string;
+  updated_by?: string;
+  updated_at?: string;
+}
+
+export type PaymentTransactionType =
+  | "advance"
+  | "settlement"
+  | "udhar_collection"
+  | "cafe"
+  | "refund"
+  | "void";
+
+export interface PaymentTransaction {
+  id: string;
+  session_id: string;
+  transaction_type: PaymentTransactionType;
+  amount: number;
+  cash_amount: number;
+  upi_amount: number;
+  payment_method: string;
+  upi_reference?: string;
+  notes?: string;
+  recorded_by: string;
+  recorded_at: string;
+  // Joined session metadata for reporting
+  table_name?: string;
+  table_kind?: string;
+  game_type?: string;
+  customer_name?: string;
+  loser_name?: string;
+  customer_phone?: string;
+  session_total?: number;
+  is_legacy_derived?: boolean;
+}
+
+export interface DailyFinancialSummary {
+  date: string; // YYYY-MM-DD in club timezone
+  revenue: number;
+  cashRevenue: number;
+  digitalRevenue: number;
+  refunds: number;
+  expenses: number;
+  netProfit: number;
+  bookingsCount: number;
+  transactionCount: number;
+  expenseCount: number;
+}
+
+export interface FinancialReportResult {
+  startDate: string;
+  endDate: string;
+  timezone: string;
+  totalRevenue: number;
+  cashCollected: number;
+  digitalCollected: number;
+  totalRefunds: number;
+  totalExpenses: number;
+  netProfit: number;
+  totalBilled: number;
+  pendingUdharInRange: number;
+  bookingsCount: number;
+  transactionCount: number;
+  dailyBreakdown: DailyFinancialSummary[];
+  categoryBreakdown: Record<string, { count: number; billed: number; collected: number }>;
+  transactions: PaymentTransaction[];
+  expenses: Expense[];
+  sessions: SessionRow[];
 }
