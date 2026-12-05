@@ -2778,8 +2778,8 @@ export async function getUdharDebtors(): Promise<UdharDebtor[]> {
   try {
     const client = getTursoClient();
     const res = await client.execute(`
-      SELECT id, table_name, table_kind, game_type, customer_name, customer_phone,
-             final_total, cash_paid, upi_paid, udhar_amount, started_at, notes, payment_status, paid, payment_method
+      SELECT id, table_name, table_kind, game_type, customer_name, customer_phone, loser_name,
+             final_total, cash_paid, upi_paid, udhar_amount, started_at, discount_reason, payment_status, paid, payment_method
       FROM sessions
       WHERE status = 'completed'
         AND (paid = 0 OR payment_status != 'Paid' OR COALESCE(udhar_amount, 0) > 0)
@@ -2824,7 +2824,7 @@ export async function getUdharDebtors(): Promise<UdharDebtor[]> {
         startedAt: String(r.started_at),
         amount,
         udharAmount: udharAmt,
-        notes: r.notes ? String(r.notes) : undefined,
+        notes: r.loser_name ? `Payer: ${String(r.loser_name)}` : (r.discount_reason ? String(r.discount_reason) : undefined),
       });
 
       if (new Date(String(r.started_at)) > new Date(debtor.lastDate)) {
