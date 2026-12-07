@@ -578,6 +578,131 @@ export async function isOwnerPushSubscriptionActive(
   return res.rows.length > 0;
 }
 
+export interface TestPushDeliveryResult {
+  subscriptionId: string;
+  ownerUsername: string;
+  provider: "FCM" | "Mozilla" | "WNS" | "Apple" | "Other";
+  status: "sent" | "failed";
+  httpStatus?: number;
+  deactivated?: boolean;
+  error?: string;
+}
+
+function classifyPushProvider(endpoint: string): TestPushDeliveryResult["provider"] {
+  if (endpoint.startsWith("https://fcm.googleapis.com/")) return "FCM";
+  if (endpoint.startsWith("https://updates.push.services.mozilla.com/")) return "Mozilla";
+  if (/^https:\/\/wns\d*\.notify\.windows\.com\//.test(endpoint)) return "WNS";
+  if (endpoint.startsWith("https://web.push.apple.com/")) return "Apple";
+  return "Other";
+}
+
+function sanitizePushErrorMessage(err: any): string {
+  const raw = String(err?.body || err?.message || "Push delivery failed");
+  return raw.replace(/https?:\/\/\S+/gi, "[redacted-endpoint]").slice(0, 200);
+}
+
+/**
+ * Sends a real Web Push delivery test to all active authorized Owner subscriptions
+ * using the configured production VAPID keys.
+ * Does NOT create sessions, bookings, payments, expenses, or owner_notifications rows.
+ */
+export async function sendOwnerTestPush(client?: Client): Promise<{
+  totalActiveSubscriptions: number;
+  sentCount: number;
+  failedCount: number;
+  results: TestPushDeliveryResult[];
+}> {
+  // Validates VAPID configuration strictly from environment variables
+  getVapidConfig();
+
+  const db = await ensureNotificationSchema(client);
+  const subsRes = await db.execute({
+    sql: "SELECT id, endpoint, p256dh, auth, owner_username FROM push_subscriptions WHERE is_active = 1 ORDER BY updated_at DESC",
+    args: [],
+  });
+
+  if (subsRes.rows.length === 0) {
+    return {
+      totalActiveSubscriptions: 0,
+      sentCount: 0,
+      failedCount: 0,
+      results: [],
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const timeIst = formatClubTime(nowIso);
+  const payload = JSON.stringify({
+    title: "Level Up — Push Delivery Test",
+    body: `Real Web Push verified at ${timeIst} IST. No session or financial records were created.`,
+    tag: `levelup-push-test-${Date.now()}`,
+    url: "/tables",
+    timestamp: Date.now(),
+  });
+
+  const results: TestPushDeliveryResult[] = [];
+  let sentCount = 0;
+  let failedCount = 0;
+
+  await Promise.allSettled(
+    (subsRes.rows as any[]).map(async (sub) => {
+      const subId = String(sub.id);
+      const endpoint = String(sub.endpoint);
+      const ownerUsername = String(sub.owner_username || "Owner");
+      const provider = classifyPushProvider(endpoint);
+
+      try {
+        const pushRes = await webpush.sendNotification(
+          {
+            endpoint,
+            keys: {
+              p256dh: String(sub.p256dh),
+              auth: String(sub.auth),
+            },
+          },
+          payload,
+          { TTL: 300 }
+        );
+        sentCount += 1;
+        results.push({
+          subscriptionId: subId,
+          ownerUsername,
+          provider,
+          status: "sent",
+          httpStatus: pushRes?.statusCode ?? 201,
+        });
+      } catch (err: any) {
+        failedCount += 1;
+        const statusCode = typeof err?.statusCode === "number" ? err.statusCode : undefined;
+        let deactivated = false;
+        if (statusCode === 404 || statusCode === 410) {
+          await db.execute({
+            sql: "UPDATE push_subscriptions SET is_active = 0, updated_at = datetime('now') WHERE id = ?",
+            args: [subId],
+          });
+          deactivated = true;
+        }
+        results.push({
+          subscriptionId: subId,
+          ownerUsername,
+          provider,
+          status: "failed",
+          httpStatus: statusCode,
+          deactivated,
+          error: sanitizePushErrorMessage(err),
+        });
+      }
+    })
+  );
+
+  return {
+    totalActiveSubscriptions: subsRes.rows.length,
+    sentCount,
+    failedCount,
+    results,
+  };
+}
+
 export async function deactivateOwnerPushSubscription(
   endpoint: string,
   client?: Client

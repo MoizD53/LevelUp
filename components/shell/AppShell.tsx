@@ -78,6 +78,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [pushPerm, setPushPerm] = useState<PushPermissionState>("default");
   const [pushSubscribed, setPushSubscribed] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
+  const [testPushBusy, setTestPushBusy] = useState(false);
   const [pushError, setPushError] = useState<string | null>(null);
   const [pushFeedback, setPushFeedback] = useState<string | null>(null);
   const path = usePathname();
@@ -195,6 +196,41 @@ export function AppShell({ children }: { children: ReactNode }) {
     setPushBusy(false);
     if (!res.success && res.error) {
       setPushError(res.error);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    setTestPushBusy(true);
+    setPushError(null);
+    setPushFeedback(null);
+    try {
+      const res = await fetch("/api/push/test", {
+        method: "POST",
+        cache: "no-store",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setPushError(data?.error || `Test push failed (HTTP ${res.status}).`);
+        return;
+      }
+      if (data.totalActiveSubscriptions === 0) {
+        setPushError("No active Owner subscriptions found in database.");
+      } else if (data.failedCount > 0 && data.sentCount === 0) {
+        const firstErr = data.results?.[0]?.error || "Delivery failed";
+        setPushError(`Test push failed for all ${data.totalActiveSubscriptions} subscription(s): ${firstErr}`);
+      } else if (data.failedCount > 0) {
+        setPushFeedback(
+          `Test push sent to ${data.sentCount}/${data.totalActiveSubscriptions} subscription(s) (${data.failedCount} failed).`
+        );
+      } else {
+        setPushFeedback(
+          `Test push delivered to ${data.sentCount}/${data.totalActiveSubscriptions} active subscription(s).`
+        );
+      }
+    } catch {
+      setPushError("Unable to reach /api/push/test. Check your connection.");
+    } finally {
+      setTestPushBusy(false);
     }
   };
 
@@ -614,14 +650,25 @@ export function AppShell({ children }: { children: ReactNode }) {
                               <span style={{ color: "var(--accent-primary)", fontWeight: 600 }}>
                                 ● Background Push Active
                               </span>
-                              <button
-                                type="button"
-                                disabled={pushBusy}
-                                onClick={handleDisablePush}
-                                style={{ all: "unset", fontSize: 10.5, color: "var(--text-muted)", cursor: "pointer", textDecoration: "underline" }}
-                              >
-                                Disable
-                              </button>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                <button
+                                  type="button"
+                                  disabled={testPushBusy || pushBusy}
+                                  onClick={handleSendTestPush}
+                                  className="btn"
+                                  style={{ height: 22, padding: "0 7px", fontSize: 10, fontWeight: 600 }}
+                                >
+                                  {testPushBusy ? "Sending..." : "Send Test Push"}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={pushBusy || testPushBusy}
+                                  onClick={handleDisablePush}
+                                  style={{ all: "unset", fontSize: 10.5, color: "var(--text-muted)", cursor: "pointer", textDecoration: "underline" }}
+                                >
+                                  Disable
+                                </button>
+                              </div>
                             </>
                           ) : (
                             <>
