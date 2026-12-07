@@ -2,17 +2,19 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { CircleDot, X, ArrowUpRight, AlertCircle, Bell, Volume2, Sliders } from "lucide-react";
-import { playChime, playTimerRingingSound, startContinuousAlarm, stopContinuousAlarm } from "@/lib/notifications/audio";
-import { showLocalNativeNotification } from "@/lib/notifications/push-service";
+import { CircleDot, X, ArrowUpRight, AlertCircle, Volume2, Sliders } from "lucide-react";
+import { playChime, startContinuousAlarm, stopContinuousAlarm } from "@/lib/notifications/audio";
+import {
+  showLocalNativeNotification,
+  syncOwnerPushSubscription,
+} from "@/lib/notifications/push-service";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { getTursoClient } from "@/lib/turso/client";
-import type { FloorNotification } from "@/lib/types";
+import type { FloorNotification, OwnerNotificationRecord } from "@/lib/types";
 
-// Module-level deduplication cache
+// Module-level deduplication cache (prevents duplicate chimes/toasts per notification ID)
 const notifiedEventIds = new Set<string>();
 
-// Read alerted session IDs from sessionStorage to persist across tab sleep/wakeups
 const getStoredAlertedIds = (): Set<string> => {
   if (typeof window === "undefined") return new Set();
   try {
@@ -31,7 +33,7 @@ const saveAlertedId = (id: string) => {
     const arr: string[] = raw ? JSON.parse(raw) : [];
     if (!arr.includes(id)) {
       arr.push(id);
-      if (arr.length > 100) arr.shift();
+      if (arr.length > 200) arr.shift();
       sessionStorage.setItem("levelup_alerted_session_starts", JSON.stringify(arr));
     }
   } catch {}
@@ -39,12 +41,11 @@ const saveAlertedId = (id: string) => {
 
 export function NotificationListener() {
   const router = useRouter();
-  const { user, isOwner } = useAuth();
+  const { isOwner } = useAuth();
   const [mounted, setMounted] = useState(false);
   const [activeToast, setActiveToast] = useState<FloorNotification | null>(null);
   const toastTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
-  // Time-up ringing alarm pop-up modal state
   const [timeUpAlarm, setTimeUpAlarm] = useState<{
     id: string;
     tableName: string;
@@ -52,15 +53,12 @@ export function NotificationListener() {
     tableId: string;
   } | null>(null);
 
-  // Cross-device tracking refs
   const alertedSessionIdsRef = useRef<Set<string>>(getStoredAlertedIds());
   const rungTimeUpSessionIdsRef = useRef<Set<string>>(new Set());
-  const locallyStartedSessionIdsRef = useRef<Set<string>>(new Set());
-  const initialMountTimeRef = useRef<number>(Date.now());
+  const initialOwnerSyncDoneRef = useRef(false);
 
   useEffect(() => {
     setMounted(true);
-    initialMountTimeRef.current = Date.now();
     return () => {
       stopContinuousAlarm();
     };
@@ -77,175 +75,230 @@ export function NotificationListener() {
     router.push(`/tables?focus=${tableId}`);
   };
 
-  const triggerFloorAlert = (notif: FloorNotification, isTimeUpRinging = false) => {
+  const triggerFloorAlert = (
+    notif: FloorNotification,
+    isTimeUpRinging = false,
+    options?: { skipNativeNotification?: boolean }
+  ) => {
     if (notifiedEventIds.has(notif.id)) return;
     notifiedEventIds.add(notif.id);
 
-    // 1. Play appropriate audio alert
     if (isTimeUpRinging || notif.type === "session_end") {
       startContinuousAlarm();
     } else {
       playChime(notif.type === "session_start" ? "session_start" : "alert");
     }
 
-    // 2. Mobile vibration
     if (typeof navigator !== "undefined" && "vibrate" in navigator) {
       try {
-        navigator.vibrate(isTimeUpRinging ? [400, 150, 400, 150, 600] : [250, 100, 250, 100, 300]);
+        navigator.vibrate(
+          isTimeUpRinging ? [400, 150, 400, 150, 600] : [250, 100, 250, 100, 300]
+        );
       } catch {}
     }
 
-    // 3. Dispatch native mobile phone notification via Service Worker
-    showLocalNativeNotification({
-      title: notif.title,
-      body: notif.body,
-      tag: notif.id,
-      url: notif.table_id ? `/tables?focus=${notif.table_id}` : "/tables",
-    });
+    if (!options?.skipNativeNotification) {
+      showLocalNativeNotification({
+        title: notif.title,
+        body: notif.body,
+        tag: notif.id,
+        url: notif.table_id ? `/tables?focus=${notif.table_id}` : "/tables",
+      });
+    }
 
-    // 4. Show in-app integrated toast (8s duration)
     if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
     setActiveToast(notif);
     toastTimeoutRef.current = setTimeout(() => {
       setActiveToast(null);
     }, 8000);
 
-    // 5. Notify open windows to refresh floor telemetry immediately
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("levelup_floor_update", { detail: notif }));
     }
   };
 
-  // Cross-device Turso live telemetry polling
+  // Owner-only: sync Web Push subscription & poll persisted backend owner_notifications
   useEffect(() => {
-    if (!mounted) return;
+    if (!mounted || !isOwner) return;
     let isCancelled = false;
+    initialOwnerSyncDoneRef.current = false;
 
-    // Request notification permission on first user tap/touch
-    if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "default") {
-      const askPerm = () => {
-        Notification.requestPermission().catch(() => {});
-        window.removeEventListener("click", askPerm);
-        window.removeEventListener("touchstart", askPerm);
-      };
-      window.addEventListener("click", askPerm, { once: true });
-      window.addEventListener("touchstart", askPerm, { once: true });
+    if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+      syncOwnerPushSubscription();
     }
 
-    const checkLiveTursoEvents = async () => {
+    const fetchOwnerNotifications = async () => {
       if (isCancelled) return;
       try {
-        const client = getTursoClient();
+        const res = await fetch("/api/notifications?limit=30", { cache: "no-store" });
+        if (!res.ok || isCancelled) return;
 
-        // Query active sessions from Turso
-        const res = await client.execute({
-          sql: `SELECT id, table_id, table_name, customer_name, duration_choice, table_amount, started_at, scheduled_end_at, created_by, status
-                FROM sessions 
-                WHERE status = 'active'
-                ORDER BY started_at DESC LIMIT 10`,
-        });
+        const data = (await res.json()) as {
+          notifications: OwnerNotificationRecord[];
+          unreadCount: number;
+        };
 
-        if (isCancelled) return;
+        window.dispatchEvent(
+          new CustomEvent("levelup_owner_notifications_data", { detail: data })
+        );
 
-        const activeSessions = (res.rows || []) as any[];
-        const nowMs = Date.now();
+        const unread = (data.notifications || []).filter((n) => !n.is_read);
+        const freshUnread = unread.filter(
+          (n) => !notifiedEventIds.has(n.id) && !alertedSessionIdsRef.current.has(n.session_id)
+        );
 
-        for (const s of activeSessions) {
-          const sessId = String(s.id);
-          const tableName = String(s.table_name || "Table");
-          const customerName = String(s.customer_name || "Player");
-          const duration = String(s.duration_choice || "30m");
-          const amount = Number(s.table_amount || 0);
-          const manager = String(s.created_by || "manager");
-          const startedAtMs = s.started_at ? new Date(String(s.started_at)).getTime() : nowMs;
-          const ageMs = nowMs - startedAtMs;
-
-          // 1. MATCH STARTED DETECTION:
-          // Alert Owner app if this session hasn't been alerted yet on this device
-          if (!alertedSessionIdsRef.current.has(sessId)) {
-            // If the session was started more than 3 minutes ago before opening the app,
-            // mark it silently without playing stale alerts
-            if (ageMs > 180000) {
-              alertedSessionIdsRef.current.add(sessId);
-              saveAlertedId(sessId);
-            } else {
-              // Recent session (< 3 minutes old or freshly started)!
-              alertedSessionIdsRef.current.add(sessId);
-              saveAlertedId(sessId);
-
-              // Don't chime the manager device that clicked Start Match locally
-              const isLocalInitiator = locallyStartedSessionIdsRef.current.has(sessId);
-              const isOwnerTarget = isOwner || user?.role === "owner" || user?.username === "owner" || !isLocalInitiator;
-
-              if (isOwnerTarget && !isLocalInitiator) {
-                triggerFloorAlert({
-                  id: `start-alert-${sessId}`,
-                  title: `🟢 Match Started: ${tableName}`,
-                  body: `Player: ${customerName} · ${duration} (₹${amount}) · Started by ${manager}`,
-                  table_id: String(s.table_id),
-                  table_name: tableName,
-                  type: "session_start",
-                  timestamp: Date.now(),
-                  read: false,
-                });
-              }
-            }
+        if (!initialOwnerSyncDoneRef.current) {
+          initialOwnerSyncDoneRef.current = true;
+          // Reopened dashboard: display unread notifications without dropping older ones
+          if (freshUnread.length === 1) {
+            const latest = freshUnread[0];
+            alertedSessionIdsRef.current.add(latest.session_id);
+            saveAlertedId(latest.session_id);
+            triggerFloorAlert(
+              {
+                id: latest.id,
+                title: latest.title,
+                body: latest.body,
+                table_id: latest.table_id,
+                table_name: latest.table_name,
+                type: "session_start",
+                timestamp: new Date(latest.started_at || latest.created_at).getTime(),
+                read: false,
+              },
+              false,
+              { skipNativeNotification: true }
+            );
+          } else if (freshUnread.length > 1) {
+            freshUnread.forEach((n) => {
+              notifiedEventIds.add(n.id);
+              alertedSessionIdsRef.current.add(n.session_id);
+              saveAlertedId(n.session_id);
+            });
+            const latest = freshUnread[0];
+            playChime("session_start");
+            if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+            setActiveToast({
+              id: `unread-summary-${latest.id}`,
+              title: `🔔 ${unread.length} Unread Match Notifications`,
+              body: `Latest: ${latest.title} — ${latest.body}`,
+              table_id: latest.table_id,
+              table_name: latest.table_name,
+              type: "session_start",
+              timestamp: Date.now(),
+              read: false,
+            });
+            toastTimeoutRef.current = setTimeout(() => setActiveToast(null), 9000);
           }
-
-          // 2. TIME-UP / SESSION EXPIRED ALARM:
-          if (s.scheduled_end_at) {
-            const endMs = new Date(String(s.scheduled_end_at)).getTime();
-            const timeSinceEndMs = nowMs - endMs;
-
-            if (nowMs >= endMs && !rungTimeUpSessionIdsRef.current.has(sessId)) {
-              // If expired more than 5 minutes ago before load, silently track it
-              if (timeSinceEndMs > 300000) {
-                rungTimeUpSessionIdsRef.current.add(sessId);
-              } else {
-                rungTimeUpSessionIdsRef.current.add(sessId);
-
-                // Start continuous ringing alarm and pop up modal with OK button
-                startContinuousAlarm();
-                setTimeUpAlarm({
-                  id: sessId,
-                  tableName,
-                  customerName,
-                  tableId: String(s.table_id),
-                });
-
-                triggerFloorAlert(
-                  {
-                    id: `time-up-alarm-${sessId}`,
-                    title: `⏰ TIME UP: ${tableName}`,
-                    body: `Match time expired for ${customerName}. Collect payment or extend now!`,
-                    table_id: String(s.table_id),
-                    table_name: tableName,
-                    type: "session_end",
-                    timestamp: Date.now(),
-                    read: false,
-                  },
-                  true
-                );
-              }
-            }
-          }
+          return;
         }
-      } catch (err) {
-        // Silent catch for network hiccups
+
+        // Live updates while Owner dashboard is open
+        for (const n of freshUnread) {
+          alertedSessionIdsRef.current.add(n.session_id);
+          saveAlertedId(n.session_id);
+          triggerFloorAlert(
+            {
+              id: n.id,
+              title: n.title,
+              body: n.body,
+              table_id: n.table_id,
+              table_name: n.table_name,
+              type: "session_start",
+              timestamp: new Date(n.started_at || n.created_at).getTime(),
+              read: false,
+            },
+            false,
+            // Only show local native OS notification if tab is hidden and push isn't already covering it,
+            // or use same tag `session-start-${session_id}` so browser deduplicates cleanly.
+            { skipNativeNotification: document.visibilityState === "visible" }
+          );
+        }
+      } catch {
+        // Silent catch for transient network errors
       }
     };
 
-    checkLiveTursoEvents();
-    // 1.2s poll for instantaneous cross-phone reaction
-    const interval = setInterval(checkLiveTursoEvents, 1200);
+    fetchOwnerNotifications();
+    const interval = setInterval(fetchOwnerNotifications, 2500);
+    const onRefresh = () => fetchOwnerNotifications();
+    window.addEventListener("levelup_owner_notifications_updated", onRefresh);
+    window.addEventListener("levelup_floor_update", onRefresh);
 
     return () => {
       isCancelled = true;
       clearInterval(interval);
+      window.removeEventListener("levelup_owner_notifications_updated", onRefresh);
+      window.removeEventListener("levelup_floor_update", onRefresh);
     };
-  }, [mounted, isOwner, user?.role, user?.username]);
+  }, [mounted, isOwner]);
 
-  // BroadcastChannel & local window listeners for same-device instant response
+  // Active session Time-Up alarm watcher (for floor operations & owner)
+  useEffect(() => {
+    if (!mounted) return;
+    let isCancelled = false;
+
+    const checkTimeUpSessions = async () => {
+      if (isCancelled) return;
+      try {
+        const client = getTursoClient();
+        const res = await client.execute({
+          sql: `SELECT id, table_id, table_name, customer_name, scheduled_end_at
+                FROM sessions
+                WHERE status = 'active' AND scheduled_end_at IS NOT NULL
+                ORDER BY started_at DESC LIMIT 10`,
+        });
+
+        if (isCancelled) return;
+        const nowMs = Date.now();
+
+        for (const s of (res.rows || []) as any[]) {
+          const sessId = String(s.id);
+          const tableName = String(s.table_name || "Table");
+          const customerName = String(s.customer_name || "Player");
+          const endMs = new Date(String(s.scheduled_end_at)).getTime();
+          const timeSinceEndMs = nowMs - endMs;
+
+          if (nowMs >= endMs && !rungTimeUpSessionIdsRef.current.has(sessId)) {
+            rungTimeUpSessionIdsRef.current.add(sessId);
+            if (timeSinceEndMs <= 300000) {
+              startContinuousAlarm();
+              setTimeUpAlarm({
+                id: sessId,
+                tableName,
+                customerName,
+                tableId: String(s.table_id),
+              });
+
+              triggerFloorAlert(
+                {
+                  id: `time-up-alarm-${sessId}`,
+                  title: `⏰ TIME UP: ${tableName}`,
+                  body: `Match time expired for ${customerName}. Collect payment or extend now!`,
+                  table_id: String(s.table_id),
+                  table_name: tableName,
+                  type: "session_end",
+                  timestamp: Date.now(),
+                  read: false,
+                },
+                true
+              );
+            }
+          }
+        }
+      } catch {
+        // Silent catch for network hiccups
+      }
+    };
+
+    checkTimeUpSessions();
+    const interval = setInterval(checkTimeUpSessions, 2000);
+    return () => {
+      isCancelled = true;
+      clearInterval(interval);
+    };
+  }, [mounted]);
+
+  // Local BroadcastChannel & window event listeners for non-session-start floor alerts (e.g. void/udhar)
   useEffect(() => {
     if (!mounted || typeof window === "undefined") return;
 
@@ -254,9 +307,9 @@ export function NotificationListener() {
       if ("BroadcastChannel" in window) {
         bc = new BroadcastChannel("levelup_floor_sync");
         bc.onmessage = (event) => {
-          if (event.data?.type === "TRIGGER_FLOOR_ALERT") {
-            const notif = event.data.notif;
-            if (notif && !locallyStartedSessionIdsRef.current.has(notif.table_id)) {
+          if (event.data?.type === "TRIGGER_FLOOR_ALERT" && isOwner) {
+            const notif = event.data.notif as FloorNotification | undefined;
+            if (notif) {
               triggerFloorAlert(notif, event.data.isTimeUp);
             }
           }
@@ -264,32 +317,19 @@ export function NotificationListener() {
       }
     } catch {}
 
-    const handleLocalSessionStarted = (e: Event) => {
-      const customEvent = e as CustomEvent<{ sessionId: string }>;
-      if (customEvent.detail?.sessionId) {
-        const id = customEvent.detail.sessionId;
-        locallyStartedSessionIdsRef.current.add(id);
-        alertedSessionIdsRef.current.add(id);
-        saveAlertedId(id);
-      }
-    };
-
     const handleLocalTrigger = (e: Event) => {
       const customEvent = e as CustomEvent<FloorNotification>;
-      if (customEvent.detail) {
+      if (customEvent.detail && isOwner) {
         triggerFloorAlert(customEvent.detail);
       }
     };
 
-    window.addEventListener("levelup_local_session_started", handleLocalSessionStarted);
     window.addEventListener("levelup_trigger_notif", handleLocalTrigger);
-
     return () => {
       if (bc) bc.close();
-      window.removeEventListener("levelup_local_session_started", handleLocalSessionStarted);
       window.removeEventListener("levelup_trigger_notif", handleLocalTrigger);
     };
-  }, [mounted]);
+  }, [mounted, isOwner]);
 
   if (!mounted) return null;
 
@@ -331,7 +371,6 @@ export function NotificationListener() {
               gap: 16,
             }}
           >
-            {/* Pulsing Alarm Icon */}
             <div
               style={{
                 width: 64,
@@ -395,7 +434,6 @@ export function NotificationListener() {
               </p>
             </div>
 
-            {/* Action Buttons */}
             <div style={{ width: "100%", display: "flex", flexDirection: "column", gap: 8, marginTop: 4 }}>
               <button
                 type="button"
@@ -436,7 +474,7 @@ export function NotificationListener() {
         </div>
       )}
 
-      {/* 2. Mobile-Optimized Telemetry Alert Banner (Centered across all screens 320px-430px) */}
+      {/* 2. Mobile-Optimized Telemetry Alert Banner */}
       {activeToast && (
         <aside
           aria-label="Floor Alert Notification"

@@ -13,7 +13,7 @@ interface AuthContextType {
   user: AuthUser | null;
   isAuthenticated: boolean;
   isLoading: boolean;
-  login: (username: string, pass: string) => { success: boolean; error?: string };
+  login: (username: string, pass: string) => Promise<{ success: boolean; error?: string }>;
   logout: () => void;
   isOwner: boolean;
 }
@@ -22,7 +22,7 @@ const AuthContext = createContext<AuthContextType>({
   user: null,
   isAuthenticated: false,
   isLoading: true,
-  login: () => ({ success: false }),
+  login: async () => ({ success: false }),
   logout: () => {},
   isOwner: false,
 });
@@ -50,49 +50,41 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const login = (usernameInput: string, passwordInput: string) => {
-    const username = (usernameInput || "").trim().toLowerCase();
+  const login = async (usernameInput: string, passwordInput: string) => {
+    const username = (usernameInput || "").trim();
     const password = (passwordInput || "").trim();
 
-    // Check Manager Credentials (ID: Manager, Pass: 123@Manager)
-    if (
-      (username === "manager" || username === "staff") &&
-      (password === "123@Manager" || password === "123@manager" || password === "manager@123")
-    ) {
-      const sessionUser: AuthUser = {
-        username: "Manager",
-        role: "staff",
-        title: "Manager",
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && data?.user) {
+        const sessionUser: AuthUser = data.user;
+        setUser(sessionUser);
+        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(sessionUser));
+        return { success: true };
+      }
+      return {
+        success: false,
+        error: data?.error || "Invalid credentials. Please verify your username and password.",
       };
-      setUser(sessionUser);
-      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(sessionUser));
-      return { success: true };
-    }
-
-    // Check Owner Credentials (ID: Owner, Pass: Owner@123)
-    if (
-      username === "owner" &&
-      (password === "Owner@123" || password === "owner@123")
-    ) {
-      const sessionUser: AuthUser = {
-        username: "Owner",
-        role: "owner",
-        title: "Owner",
+    } catch {
+      return {
+        success: false,
+        error: "Unable to reach authentication server. Please check your connection.",
       };
-      setUser(sessionUser);
-      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(sessionUser));
-      return { success: true };
     }
-
-    return {
-      success: false,
-      error: "Invalid credentials. Please verify your username and password.",
-    };
   };
 
   const logout = () => {
     setUser(null);
     localStorage.removeItem(AUTH_STORAGE_KEY);
+    // Clear auth cookie on server; intentionally keep Owner Web Push subscription active
+    // so Owner continues receiving push notifications while logged out.
+    fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
   };
 
   const isOwner = user?.role === "owner";

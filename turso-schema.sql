@@ -142,3 +142,42 @@ CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
 CREATE INDEX IF NOT EXISTS idx_expenses_category ON expenses(category);
 CREATE INDEX IF NOT EXISTS idx_payment_tx_session ON payment_transactions(session_id);
 CREATE INDEX IF NOT EXISTS idx_payment_tx_recorded_at ON payment_transactions(recorded_at);
+
+CREATE TABLE IF NOT EXISTS owner_notifications (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  event_type TEXT NOT NULL DEFAULT 'session_start',
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  table_id TEXT,
+  table_name TEXT,
+  game_type TEXT,
+  player_name TEXT,
+  started_at TEXT,
+  created_by TEXT,
+  is_read INTEGER NOT NULL DEFAULT 0,
+  read_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(session_id, event_type)
+);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id TEXT PRIMARY KEY,
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  owner_username TEXT NOT NULL DEFAULT 'Owner',
+  user_agent TEXT,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS server_config (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_owner_notif_unread ON owner_notifications(is_read, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_push_sub_active ON push_subscriptions(is_active);

@@ -1,8 +1,8 @@
 "use client";
 
-import { useState, useEffect, type ReactNode } from "react";
+import { useState, useEffect, useCallback, type ReactNode } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   LayoutDashboard,
   CircleDot,
@@ -28,6 +28,16 @@ import { Logo } from "@/components/ui/Logo";
 import { PwaRegister } from "@/components/pwa/PwaRegister";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { TerminalAuth } from "@/components/auth/TerminalAuth";
+import { formatClubDateTime } from "@/lib/timezone";
+import {
+  getActivePushSubscriptionState,
+  getNotificationPermissionState,
+  isPushSupported,
+  requestAndSubscribeOwnerPush,
+  unsubscribeOwnerPush,
+  type PushPermissionState,
+} from "@/lib/notifications/push-service";
+import type { OwnerNotificationRecord } from "@/lib/types";
 
 const NotificationListener = dynamic(
   () => import("@/components/realtime/NotificationListener").then((mod) => mod.NotificationListener),
@@ -62,7 +72,89 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [notifOpen, setNotifOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [ownerNotifs, setOwnerNotifs] = useState<OwnerNotificationRecord[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [notifAuthError, setNotifAuthError] = useState(false);
+  const [pushPerm, setPushPerm] = useState<PushPermissionState>("default");
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
   const path = usePathname();
+  const router = useRouter();
+
+  const refreshPushState = useCallback(async () => {
+    setPushPerm(getNotificationPermissionState());
+    const active = await getActivePushSubscriptionState();
+    setPushSubscribed(active);
+  }, []);
+
+  const loadOwnerNotifs = useCallback(async () => {
+    if (!isOwner) return;
+    try {
+      const res = await fetch("/api/notifications?limit=30", { cache: "no-store" });
+      if (res.status === 401 || res.status === 403) {
+        setNotifAuthError(true);
+        return;
+      }
+      if (!res.ok) return;
+      setNotifAuthError(false);
+      const data = await res.json();
+      setOwnerNotifs(data.notifications || []);
+      setUnreadCount(Number(data.unreadCount || 0));
+    } catch {
+      // Ignore transient network errors
+    }
+  }, [isOwner]);
+
+  useEffect(() => {
+    if (!isOwner) return;
+    loadOwnerNotifs();
+    refreshPushState();
+
+    const handleData = (e: Event) => {
+      const detail = (e as CustomEvent<{ notifications: OwnerNotificationRecord[]; unreadCount: number }>).detail;
+      if (detail) {
+        setOwnerNotifs(detail.notifications || []);
+        setUnreadCount(Number(detail.unreadCount || 0));
+        setNotifAuthError(false);
+      }
+    };
+    const handleRefresh = () => {
+      loadOwnerNotifs();
+      refreshPushState();
+    };
+
+    window.addEventListener("levelup_owner_notifications_data", handleData);
+    window.addEventListener("levelup_owner_notifications_updated", handleRefresh);
+    return () => {
+      window.removeEventListener("levelup_owner_notifications_data", handleData);
+      window.removeEventListener("levelup_owner_notifications_updated", handleRefresh);
+    };
+  }, [isOwner, loadOwnerNotifs, refreshPushState]);
+
+  const handleEnablePush = async () => {
+    setPushBusy(true);
+    await requestAndSubscribeOwnerPush();
+    await refreshPushState();
+    setPushBusy(false);
+  };
+
+  const handleDisablePush = async () => {
+    setPushBusy(true);
+    await unsubscribeOwnerPush();
+    await refreshPushState();
+    setPushBusy(false);
+  };
+
+  const handleMarkRead = async (ids?: string[], all = false) => {
+    try {
+      await fetch("/api/notifications/read", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(all ? { all: true } : { ids }),
+      });
+      await loadOwnerNotifs();
+    } catch {}
+  };
 
   // Restore sidebar collapsed preference from localStorage
   useEffect(() => {
@@ -357,25 +449,43 @@ export function AppShell({ children }: { children: ReactNode }) {
                 <div className="notif-wrapper" style={{ position: "relative" }}>
                   <button
                     onClick={() => {
-                      setNotifOpen(!notifOpen);
+                      const next = !notifOpen;
+                      setNotifOpen(next);
                       setProfileOpen(false);
+                      if (next) {
+                        loadOwnerNotifs();
+                        refreshPushState();
+                      }
                     }}
                     className="btn"
                     style={{ width: 34, height: 34, padding: 0, position: "relative" }}
                     aria-label="System notifications"
                   >
-                    <Bell size={15} style={{ color: "var(--text-secondary)" }} />
-                    <span
-                      style={{
-                        position: "absolute",
-                        top: 6,
-                        right: 6,
-                        width: 5,
-                        height: 5,
-                        borderRadius: "50%",
-                        background: "var(--accent-primary)",
-                      }}
-                    />
+                    <Bell size={15} style={{ color: unreadCount > 0 ? "var(--accent-primary)" : "var(--text-secondary)" }} />
+                    {unreadCount > 0 && (
+                      <span
+                        style={{
+                          position: "absolute",
+                          top: -4,
+                          right: -4,
+                          minWidth: 16,
+                          height: 16,
+                          padding: "0 4px",
+                          borderRadius: 999,
+                          background: "var(--accent-primary)",
+                          color: "#030806",
+                          fontSize: 10,
+                          fontWeight: 800,
+                          fontFamily: "var(--font-mono)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          boxShadow: "0 0 8px rgba(0, 199, 138, 0.5)",
+                        }}
+                      >
+                        {unreadCount > 99 ? "99+" : unreadCount}
+                      </span>
+                    )}
                   </button>
 
                   {notifOpen && (
@@ -385,7 +495,8 @@ export function AppShell({ children }: { children: ReactNode }) {
                         position: "absolute",
                         top: "calc(100% + 8px)",
                         right: 0,
-                        width: 280,
+                        width: 340,
+                        maxWidth: "calc(100vw - 24px)",
                         padding: "14px",
                         zIndex: 60,
                       }}
@@ -396,34 +507,152 @@ export function AppShell({ children }: { children: ReactNode }) {
                           justifyContent: "space-between",
                           alignItems: "center",
                           marginBottom: 10,
-                          paddingBottom: 6,
+                          paddingBottom: 8,
                           borderBottom: "1px solid var(--border-subtle)",
+                          gap: 8,
                         }}
                       >
-                        <span style={{ fontSize: 12, fontWeight: 700, color: "var(--text-primary)" }}>
-                          Live Shift Alerts
-                        </span>
-                        <span className="badge" style={{ fontSize: 10, padding: "2px 6px" }}>
-                          Active
-                        </span>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-primary)" }}>
+                            Owner Alerts
+                          </span>
+                          {unreadCount > 0 && (
+                            <span className="badge" style={{ fontSize: 10, padding: "2px 6px", color: "var(--accent-primary)" }}>
+                              {unreadCount} unread
+                            </span>
+                          )}
+                        </div>
+                        {unreadCount > 0 && (
+                          <button
+                            type="button"
+                            style={{ all: "unset", fontSize: 11, color: "var(--accent-primary)", fontWeight: 600, cursor: "pointer" }}
+                            onClick={() => handleMarkRead(undefined, true)}
+                          >
+                            Mark all read
+                          </button>
+                        )}
                       </div>
 
-                      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                        <div style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 12 }}>
-                          <span style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--accent-primary)", marginTop: 5, flexShrink: 0 }} />
-                          <div>
-                            <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>Real-Time Synchronization</div>
-                            <div style={{ color: "var(--text-muted)", fontSize: 11 }}>Active cross-terminal session sync</div>
-                          </div>
-                        </div>
-                        <div style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 12 }}>
-                          <span style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--accent-primary)", marginTop: 5, flexShrink: 0 }} />
-                          <div>
-                            <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>Audio Match Chimes</div>
-                            <div style={{ color: "var(--text-muted)", fontSize: 11 }}>Time-up sound notification active</div>
-                          </div>
-                        </div>
+                      {/* Push Subscription Status Bar */}
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "8px 10px",
+                          borderRadius: "var(--r-xs)",
+                          background: "var(--bg-surface-inset)",
+                          border: "1px solid var(--border-subtle)",
+                          marginBottom: 10,
+                          fontSize: 11,
+                        }}
+                      >
+                        {!isPushSupported() ? (
+                          <span style={{ color: "var(--text-muted)" }}>
+                            Browser push unavailable (in-app ledger active)
+                          </span>
+                        ) : pushPerm === "denied" ? (
+                          <span style={{ color: "var(--amber)" }}>
+                            Browser notifications blocked — enable in site settings
+                          </span>
+                        ) : pushPerm === "granted" && pushSubscribed ? (
+                          <>
+                            <span style={{ color: "var(--accent-primary)", fontWeight: 600 }}>
+                              ● Background Push Active
+                            </span>
+                            <button
+                              type="button"
+                              disabled={pushBusy}
+                              onClick={handleDisablePush}
+                              style={{ all: "unset", fontSize: 10.5, color: "var(--text-muted)", cursor: "pointer", textDecoration: "underline" }}
+                            >
+                              Disable
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <span style={{ color: "var(--text-secondary)" }}>
+                              Receive alerts when closed
+                            </span>
+                            <button
+                              type="button"
+                              disabled={pushBusy}
+                              onClick={handleEnablePush}
+                              className="btn btn-primary"
+                              style={{ height: 24, padding: "0 8px", fontSize: 10.5, fontWeight: 700 }}
+                            >
+                              {pushBusy ? "Enabling..." : "Enable Push"}
+                            </button>
+                          </>
+                        )}
                       </div>
+
+                      {notifAuthError ? (
+                        <div style={{ fontSize: 11.5, color: "var(--amber)", padding: "10px 4px", lineHeight: 1.4 }}>
+                          Please sign out and sign back in as Owner to sync server notifications.
+                        </div>
+                      ) : ownerNotifs.length === 0 ? (
+                        <div style={{ fontSize: 12, color: "var(--text-muted)", textAlign: "center", padding: "18px 8px" }}>
+                          No match start notifications yet.
+                        </div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 320, overflowY: "auto", paddingRight: 2 }}>
+                          {ownerNotifs.map((n) => (
+                            <div
+                              key={n.id}
+                              style={{
+                                padding: "8px 10px",
+                                borderRadius: "var(--r-xs)",
+                                background: n.is_read ? "transparent" : "rgba(0, 199, 138, 0.07)",
+                                border: n.is_read ? "1px solid var(--border-subtle)" : "1px solid rgba(0, 199, 138, 0.25)",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 4,
+                              }}
+                            >
+                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6 }}>
+                                <div style={{ fontSize: 12, fontWeight: n.is_read ? 600 : 700, color: "var(--text-primary)", lineHeight: 1.3 }}>
+                                  {!n.is_read && (
+                                    <span style={{ display: "inline-block", width: 6, height: 6, borderRadius: "50%", background: "var(--accent-primary)", marginRight: 6, verticalAlign: "middle" }} />
+                                  )}
+                                  {n.title}
+                                </div>
+                                <span style={{ fontSize: 10, color: "var(--text-muted)", fontFamily: "var(--font-mono)", flexShrink: 0 }}>
+                                  {formatClubDateTime(n.started_at || n.created_at)}
+                                </span>
+                              </div>
+                              <div style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.35 }}>
+                                {n.body}
+                              </div>
+                              <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 2 }}>
+                                {n.table_id && (
+                                  <button
+                                    type="button"
+                                    style={{ all: "unset", fontSize: 10.5, color: "var(--accent-primary)", fontWeight: 600, cursor: "pointer" }}
+                                    onClick={() => {
+                                      if (!n.is_read) handleMarkRead([n.id]);
+                                      setNotifOpen(false);
+                                      router.push(`/tables?focus=${n.table_id}`);
+                                    }}
+                                  >
+                                    View Table
+                                  </button>
+                                )}
+                                {!n.is_read && (
+                                  <button
+                                    type="button"
+                                    style={{ all: "unset", fontSize: 10.5, color: "var(--text-muted)", cursor: "pointer" }}
+                                    onClick={() => handleMarkRead([n.id])}
+                                  >
+                                    Mark read
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
 
                       <div
                         style={{
@@ -434,10 +663,10 @@ export function AppShell({ children }: { children: ReactNode }) {
                         }}
                       >
                         <button
-                          style={{ all: "unset", fontSize: 11, color: "var(--accent-primary)", fontWeight: 600, cursor: "pointer" }}
+                          style={{ all: "unset", fontSize: 11, color: "var(--text-muted)", fontWeight: 600, cursor: "pointer" }}
                           onClick={() => setNotifOpen(false)}
                         >
-                          Dismiss
+                          Close
                         </button>
                       </div>
                     </div>

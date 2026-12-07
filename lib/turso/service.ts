@@ -1378,7 +1378,7 @@ export async function settleArenaSession(params: {
 }
 
 
-/** 16. Start Timed Floor Session (Atomic Server Guard & Snapshot) */
+/** 16. Start Timed Floor Session (Authoritative Backend API: Atomic Guard + Persisted Notification + Web Push) */
 export async function startFloorSession(params: {
   tableId: string;
   tableName: string;
@@ -1394,119 +1394,25 @@ export async function startFloorSession(params: {
   managerName?: string;
 }): Promise<{ success: boolean; sessionId?: string; error?: string }> {
   try {
-    const client = getTursoClient();
-
-    // 1. Atomic Availability Guard
-    const checkTable = await client.execute({
-      sql: "SELECT status FROM club_tables WHERE id = ?",
-      args: [params.tableId],
+    const res = await fetch("/api/sessions/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
     });
 
-    if (checkTable.rows.length > 0 && checkTable.rows[0].status === "playing") {
-      return { success: false, error: "Table is already occupied by an active match." };
+    const data = await res.json();
+    if (!res.ok || !data?.success) {
+      return { success: false, error: data?.error || "Failed to start floor session." };
     }
 
-    const sessionId = `sess_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-    const nowIso = new Date().toISOString();
-    const pCount = params.playerCount && params.playerCount > 0 ? params.playerCount : 2;
-    const durationMins = params.durationMinutes && params.durationMinutes > 0
-      ? params.durationMinutes
-      : (params.durationChoice === "1h" ? 60 : 30);
-    const scheduledEndIso = new Date(Date.now() + durationMins * 60000).toISOString();
-
-    // 2. Insert Session with Rate Snapshot and Scheduled End
-    await client.execute({
-      sql: `INSERT INTO sessions (
-              id, table_id, table_name, table_kind, game_type, customer_name, customer_phone, player_count, extra_player_fee,
-              hourly_rate, rate_snapshot, started_at, scheduled_end_at, duration_choice, duration_minutes,
-              table_amount, final_total, status, paid, payment_status, created_by
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, 'Unpaid', ?)`,
-      args: [
-        sessionId,
-        params.tableId,
-        params.tableName,
-        params.tableKind,
-        params.gameType || null,
-        params.playerName.trim(),
-        params.phone ? params.phone.trim() : null,
-        pCount,
-        params.extraPlayerFee || 0,
-        params.rateSnapshot,
-        params.rateSnapshot,
-        nowIso,
-        scheduledEndIso,
-        params.durationChoice,
-        durationMins,
-        params.rateSnapshot,
-        params.rateSnapshot,
-        params.managerName || "manager",
-      ],
-    });
-
-    // 3. Mark Table Occupied
-    await client.execute({
-      sql: `UPDATE club_tables 
-            SET status = 'playing', current_player = ?, current_phone = ?, player_count = ?,
-                game_type = ?,
-                session_started_at = ?, scheduled_end_at = ?, duration_choice = ?,
-                current_session_id = ?, updated_at = datetime('now')
-            WHERE id = ?`,
-      args: [
-        params.playerName.trim(),
-        params.phone ? params.phone.trim() : null,
-        pCount,
-        params.gameType || null,
-        nowIso,
-        scheduledEndIso,
-        params.durationChoice,
-        sessionId,
-        params.tableId,
-      ],
-    });
-
-    // 4. Record Audit Log
-    await client.execute({
-      sql: `INSERT INTO audit_logs (id, action, role, target_id, details) VALUES (?, ?, ?, ?, ?)`,
-      args: [
-        `audit_${Date.now()}`,
-        "START_SESSION",
-        "staff",
-        params.tableId,
-        JSON.stringify({
-          sessionId,
-          tableName: params.tableName,
-          player: params.playerName,
-          gameType: params.gameType,
-          duration: params.durationChoice,
-          price: params.rateSnapshot,
-          manager: params.managerName || "manager",
-        }),
-      ],
-    });
+    const sessionId = String(data.sessionId);
 
     if (typeof window !== "undefined") {
-      const alertNotif = {
-        id: `start-alert-${sessionId}-${Date.now()}`,
-        title: `🟢 Match Started: ${params.tableName}`,
-        body: `Match for "${params.playerName.trim()}" (${params.durationChoice} · ₹${params.rateSnapshot}) started by ${params.managerName || "manager"}.`,
-        table_id: params.tableId,
-        table_name: params.tableName,
-        type: "session_start" as const,
-        timestamp: Date.now(),
-        read: false,
-      };
-
-      window.dispatchEvent(
-        new CustomEvent("levelup_trigger_notif", { detail: alertNotif })
-      );
       window.dispatchEvent(new CustomEvent("levelup_floor_update"));
+      window.dispatchEvent(new CustomEvent("levelup_owner_notifications_updated"));
 
       try {
         const bc = new BroadcastChannel("levelup_floor_sync");
-        bc.postMessage({
-          type: "TRIGGER_FLOOR_ALERT",
-          notif: alertNotif,
-        });
         bc.postMessage({ type: "floor_update", action: "start_session", tableId: params.tableId });
         bc.close();
       } catch (e) {}

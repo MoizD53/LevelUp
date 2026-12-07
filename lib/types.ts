@@ -283,3 +283,20 @@ export interface FinancialReportResult {
   expenses: Expense[];
   sessions: SessionRow[];
 }
+
+export interface OwnerNotificationRecord {
+  id: string;
+  session_id: string;
+  event_type: "session_start" | string;
+  title: string;
+  body: string;
+  table_id?: string;
+  table_name?: string;
+  game_type?: string;
+  player_name?: string;
+  started_at?: string;
+  created_by?: string;
+  is_read: boolean;
+  read_at?: string;
+  created_at: string;
+}

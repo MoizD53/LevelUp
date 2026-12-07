@@ -1,5 +1,5 @@
 // LEVEL UP PWA Service Worker
-const SW_VERSION = 'v2026-10-22-levelup-production';
+const SW_VERSION = 'v2026-12-07-levelup-owner-push';
 const CACHE_NAME = `levelup-${SW_VERSION}`;
 
 const STATIC_ASSETS = [
@@ -72,7 +72,9 @@ self.addEventListener('push', (event) => {
   let payload = {
     title: 'Floor Alert — Level Up',
     body: 'A table activity has been logged on the arena floor.',
-    url: '/tables'
+    url: '/tables',
+    tag: '',
+    notificationId: '',
   };
 
   if (event.data) {
@@ -88,10 +90,11 @@ self.addEventListener('push', (event) => {
     icon: '/icon.svg',
     badge: '/icon.svg',
     vibrate: [250, 100, 250, 100, 250],
-    tag: payload.tag || `floor-${Date.now()}`,
+    tag: payload.tag || (payload.notificationId ? `notif-${payload.notificationId}` : `floor-${Date.now()}`),
     renotify: true,
     data: {
       url: payload.url || '/tables',
+      notificationId: payload.notificationId || null,
       timestamp: Date.now()
     }
   };

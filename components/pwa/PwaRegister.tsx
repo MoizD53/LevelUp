@@ -3,8 +3,14 @@
 import { useEffect, useState } from "react";
 import { Download, X, Bell, Share2, PlusSquare } from "lucide-react";
 import { usePWAInstall } from "@/hooks/use-pwa-install";
+import { useAuth } from "@/lib/auth/AuthContext";
+import {
+  requestAndSubscribeOwnerPush,
+  syncOwnerPushSubscription,
+} from "@/lib/notifications/push-service";
 
 export function PwaRegister() {
+  const { isOwner } = useAuth();
   const { isInstallable, isInstalled, isIOS, installApp } = usePWAInstall();
   const [showInstallBanner, setShowInstallBanner] = useState(false);
   const [showNotifBanner, setShowNotifBanner] = useState(false);
@@ -18,17 +24,31 @@ export function PwaRegister() {
         .register("/sw.js", { updateViaCache: "none" })
         .then((reg) => {
           reg.update();
-
-          if ("Notification" in window && Notification.permission === "default") {
-            const hasDismissed = sessionStorage.getItem("levelup_notif_dismissed");
-            if (!hasDismissed) {
-              setTimeout(() => setShowNotifBanner(true), 3000);
-            }
-          }
         })
         .catch((err) => console.debug("SW registration info:", err));
     }
   }, []);
+
+  // Owner-only notification permission & Web Push subscription sync
+  useEffect(() => {
+    if (typeof window === "undefined" || !isOwner) {
+      setShowNotifBanner(false);
+      return;
+    }
+
+    if ("Notification" in window) {
+      if (Notification.permission === "granted") {
+        syncOwnerPushSubscription();
+        setShowNotifBanner(false);
+      } else if (Notification.permission === "default") {
+        const hasDismissed = sessionStorage.getItem("levelup_notif_dismissed");
+        if (!hasDismissed) {
+          const timer = setTimeout(() => setShowNotifBanner(true), 2000);
+          return () => clearTimeout(timer);
+        }
+      }
+    }
+  }, [isOwner]);
 
   useEffect(() => {
     if (isInstallable && !isInstalled) {
@@ -39,13 +59,14 @@ export function PwaRegister() {
 
   const handleRequestNotifications = async () => {
     setShowNotifBanner(false);
-    if (!("Notification" in window)) return;
+    if (!("Notification" in window) || !isOwner) return;
     try {
-      const permission = await Notification.requestPermission();
+      const { permission } = await requestAndSubscribeOwnerPush();
+      window.dispatchEvent(new CustomEvent("levelup_owner_notifications_updated"));
       if (permission === "granted" && "serviceWorker" in navigator) {
         const reg = await navigator.serviceWorker.ready;
-        reg.showNotification("Level Up Floor Alerts Active", {
-          body: "Real-time alerts for active tables, player check-ins, and bills enabled.",
+        reg.showNotification("Level Up Owner Alerts Active", {
+          body: "You will receive instant alerts whenever a game starts, even when the dashboard is closed.",
           icon: "/icon.svg",
           badge: "/icon.svg",
           tag: "levelup-welcome",
@@ -55,8 +76,6 @@ export function PwaRegister() {
       console.debug("Notification permission error:", err);
     }
   };
-
-  if (isInstalled) return null;
 
   return (
     <>
@@ -145,8 +164,8 @@ export function PwaRegister() {
         </div>
       )}
 
-      {/* ── Integrated Notification Permission Request Banner ──────────────── */}
-      {showNotifBanner && (
+      {/* ── Integrated Owner Notification Permission Request Banner ───────── */}
+      {isOwner && showNotifBanner && (
         <div
           style={{
             position: "fixed",
@@ -184,10 +203,10 @@ export function PwaRegister() {
 
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-primary)", lineHeight: 1.2 }}>
-              Enable Table Alerts
+              Enable Owner Push Alerts
             </div>
             <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.2 }}>
-              Receive alerts for active tables and check-ins
+              Get instant game start alerts even when closed
             </div>
           </div>
 
@@ -226,7 +245,7 @@ export function PwaRegister() {
       )}
 
       {/* ── iOS Safari Guided Instructions Modal ────────────────────────────── */}
-      {showIOSGuide && (
+      {showIOSGuide && !isInstalled && (
         <div
           style={{
             position: "fixed",
