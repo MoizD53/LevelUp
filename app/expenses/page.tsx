@@ -28,7 +28,7 @@ import {
   updateExpense,
   deleteExpense,
 } from "@/lib/turso/service";
-import { getClubTodayStr } from "@/lib/timezone";
+import { CLUB_TIMEZONE, getClubTodayStr } from "@/lib/timezone";
 import type { Expense, ExpenseCategory } from "@/lib/types";
 
 const CATEGORIES: ExpenseCategory[] = [
@@ -77,7 +77,11 @@ export default function ExpensesPage() {
   const [formNotes, setFormNotes] = useState("");
   const [formSalaryStaff, setFormSalaryStaff] = useState("");
   const [formSalaryMonth, setFormSalaryMonth] = useState(
-    new Date().toLocaleString("en-US", { month: "long", year: "numeric" })
+    new Date().toLocaleString("en-US", {
+      timeZone: CLUB_TIMEZONE,
+      month: "long",
+      year: "numeric",
+    })
   );
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);

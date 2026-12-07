@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useAuth } from "@/lib/auth/AuthContext";
+import { formatClubTime } from "@/lib/timezone";
 import { getLiveSessions, getLiveTables, voidOrDeleteSession } from "@/lib/turso/service";
 import type { SessionRow, ClubTable } from "@/lib/types";
 import { ManageSessionModal } from "@/components/floor/ManageSessionModal";
@@ -242,7 +243,7 @@ export default function SessionsPage() {
                           : `${s.table} (${s.game_type ? `${s.table_kind || "Table"} — ${s.game_type}` : (s.table_kind || "Table")})`}
                       </td>
                       <td style={{ padding: "12px 16px", fontSize: 12, color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
-                        {new Date(s.started_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                        {formatClubTime(s.started_at)}
                       </td>
                       <td style={{ padding: "12px 16px", fontSize: 12, color: "var(--text-secondary)" }}>
                         {s.duration}

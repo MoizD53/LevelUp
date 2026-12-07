@@ -1,6 +1,7 @@
 import { getTursoClient } from "./client";
 import {
   CLUB_TIMEZONE,
+  parseDbTimestamp,
   toClubDateStr,
   getClubTodayStr,
   getClubYesterdayStr,
@@ -367,13 +368,40 @@ export async function getCategoryTableUsageToday(): Promise<Record<TableKind, Ca
       }
     }
 
-    // Query today's sessions in club timezone (+330 mins IST, excluding voided)
-    const sessionsRes = await client.execute({
-      sql: `SELECT table_kind, customer_name, customer_phone, final_total, cash_paid, upi_paid, paid, duration_minutes 
-            FROM sessions 
-            WHERE date(started_at, '+330 minutes') = ? AND status != 'voided'`,
-      args: [today],
-    });
+    // Query today's sessions (started in Asia/Kolkata calendar day) and today's actual payment receipts
+    const [sessionsRes, txRes, legacyPaidRes] = await Promise.all([
+      client.execute({
+        sql: `SELECT table_kind, customer_name, customer_phone, final_total, duration_minutes 
+              FROM sessions 
+              WHERE date(started_at, '+330 minutes') = ? AND status != 'voided'`,
+        args: [today],
+      }),
+      client.execute({
+        sql: `SELECT pt.amount, pt.recorded_at, pt.transaction_type, s.table_kind
+              FROM payment_transactions pt
+              LEFT JOIN sessions s ON pt.session_id = s.id
+              WHERE date(pt.recorded_at, '+330 minutes') = ?
+                AND pt.transaction_type != 'void'
+                AND (
+                  s.id IS NULL
+                  OR s.status != 'voided'
+                  OR EXISTS (
+                    SELECT 1 FROM payment_transactions pt2
+                    WHERE pt2.session_id = pt.session_id AND pt2.transaction_type = 'refund'
+                  )
+                )`,
+        args: [today],
+      }),
+      client.execute({
+        sql: `SELECT table_kind, cash_paid, upi_paid, ended_at, started_at
+              FROM sessions s
+              WHERE s.status != 'voided'
+                AND NOT EXISTS (SELECT 1 FROM payment_transactions pt WHERE pt.session_id = s.id)
+                AND (COALESCE(s.cash_paid, 0) + COALESCE(s.upi_paid, 0)) > 0
+                AND date(COALESCE(s.ended_at, s.started_at), '+330 minutes') = ?`,
+        args: [today],
+      }),
+    ]);
 
     const custSets: Record<TableKind, Set<string>> = {
       Royal: new Set(),
@@ -389,11 +417,22 @@ export async function getCategoryTableUsageToday(): Promise<Record<TableKind, Ca
       const cust = (s.customer_phone || s.customer_name || "").toLowerCase().trim();
       if (cust) custSets[kind].add(cust);
 
-      const billed = Number(s.final_total || 0);
-      const actualCollected = Number(s.cash_paid || 0) + Number(s.upi_paid || 0);
-      baseMap[kind].totalBilled += billed;
-      baseMap[kind].amountCollected += actualCollected > 0 ? actualCollected : (s.paid ? billed : 0);
+      baseMap[kind].totalBilled += Number(s.final_total || 0);
       baseMap[kind].totalOccupiedMinutes += Number(s.duration_minutes || 0);
+    }
+
+    for (const r of txRes.rows as any[]) {
+      if (toClubDateStr(String(r.recorded_at)) !== today) continue;
+      const kind = (r.table_kind as TableKind) || "Snooker";
+      if (!baseMap[kind]) continue;
+      baseMap[kind].amountCollected += Number(r.amount || 0);
+    }
+
+    for (const r of legacyPaidRes.rows as any[]) {
+      if (toClubDateStr(String(r.ended_at || r.started_at)) !== today) continue;
+      const kind = (r.table_kind as TableKind) || "Snooker";
+      if (!baseMap[kind]) continue;
+      baseMap[kind].amountCollected += Number(r.cash_paid || 0) + Number(r.upi_paid || 0);
     }
 
     baseMap.Royal.uniqueCustomers = custSets.Royal.size;
@@ -858,11 +897,11 @@ export async function getExpenses(filterCategory?: string, dateFrom?: string, da
       args.push(filterCategory);
     }
     if (dateFrom) {
-      query += " AND date(expense_date) >= ?";
+      query += " AND date(COALESCE(NULLIF(expense_date, ''), created_at), '+330 minutes') >= ?";
       args.push(dateFrom);
     }
     if (dateTo) {
-      query += " AND date(expense_date) <= ?";
+      query += " AND date(COALESCE(NULLIF(expense_date, ''), created_at), '+330 minutes') <= ?";
       args.push(dateTo);
     }
 
@@ -875,7 +914,7 @@ export async function getExpenses(filterCategory?: string, dateFrom?: string, da
       title: String(r.title),
       category: r.category as Expense["category"],
       amount: Number(r.amount),
-      expense_date: String(r.expense_date).slice(0, 10),
+      expense_date: toClubDateStr(String(r.expense_date || r.created_at || "")),
       payment_method: r.payment_method as Expense["payment_method"],
       paid_to: String(r.paid_to),
       notes: r.notes ? String(r.notes) : undefined,
@@ -1003,27 +1042,42 @@ export async function getStaffAccountability(): Promise<StaffStats[]> {
   const { today } = getLocalDateStrings();
   try {
     const client = getTursoClient();
-    const res = await client.execute({
-      sql: `SELECT created_by, status, paid, final_total, cash_paid, upi_paid, udhar_amount
-            FROM sessions
-            WHERE date(started_at, '+330 minutes') = ? AND status != 'voided'`,
-      args: [today],
-    });
+    const [res, txRes, legacyPaidRes] = await Promise.all([
+      client.execute({
+        sql: `SELECT created_by, status, paid, final_total, cash_paid, upi_paid, udhar_amount
+              FROM sessions
+              WHERE date(started_at, '+330 minutes') = ? AND status != 'voided'`,
+        args: [today],
+      }),
+      client.execute({
+        sql: `SELECT pt.recorded_by, pt.amount, pt.recorded_at
+              FROM payment_transactions pt
+              LEFT JOIN sessions s ON pt.session_id = s.id
+              WHERE date(pt.recorded_at, '+330 minutes') = ?
+                AND pt.transaction_type != 'void'
+                AND (
+                  s.id IS NULL
+                  OR s.status != 'voided'
+                  OR EXISTS (
+                    SELECT 1 FROM payment_transactions pt2
+                    WHERE pt2.session_id = pt.session_id AND pt2.transaction_type = 'refund'
+                  )
+                )`,
+        args: [today],
+      }),
+      client.execute({
+        sql: `SELECT created_by, cash_paid, upi_paid, ended_at, started_at
+              FROM sessions s
+              WHERE s.status != 'voided'
+                AND NOT EXISTS (SELECT 1 FROM payment_transactions pt WHERE pt.session_id = s.id)
+                AND (COALESCE(s.cash_paid, 0) + COALESCE(s.upi_paid, 0)) > 0
+                AND date(COALESCE(s.ended_at, s.started_at), '+330 minutes') = ?`,
+        args: [today],
+      }),
+    ]);
 
     const map = new Map<string, StaffStats>();
-
-    // Seed default manager
-    map.set("manager", {
-      managerName: "manager",
-      entriesToday: 0,
-      sessionsStarted: 0,
-      sessionsCompleted: 0,
-      collectionsRecorded: 0,
-      outstandingPayments: 0,
-    });
-
-    for (const r of res.rows as any[]) {
-      const name = String(r.created_by || "manager");
+    const ensureStaff = (name: string) => {
       if (!map.has(name)) {
         map.set(name, {
           managerName: name,
@@ -1034,7 +1088,14 @@ export async function getStaffAccountability(): Promise<StaffStats[]> {
           outstandingPayments: 0,
         });
       }
-      const item = map.get(name)!;
+      return map.get(name)!;
+    };
+
+    // Seed default manager
+    ensureStaff("manager");
+
+    for (const r of res.rows as any[]) {
+      const item = ensureStaff(String(r.created_by || "manager"));
       item.entriesToday += 1;
       if (r.status === "active") item.sessionsStarted += 1;
       if (r.status === "completed") item.sessionsCompleted += 1;
@@ -1043,10 +1104,21 @@ export async function getStaffAccountability(): Promise<StaffStats[]> {
       const effectiveCollected = collected > 0 ? collected : (r.paid ? amt : 0);
       const udhar = r.udhar_amount != null ? Number(r.udhar_amount) : Math.max(0, amt - effectiveCollected);
 
-      item.collectionsRecorded += effectiveCollected;
       if (!r.paid && udhar > 0) {
         item.outstandingPayments += udhar;
       }
+    }
+
+    for (const r of txRes.rows as any[]) {
+      if (toClubDateStr(String(r.recorded_at)) !== today) continue;
+      const item = ensureStaff(String(r.recorded_by || "manager"));
+      item.collectionsRecorded += Number(r.amount || 0);
+    }
+
+    for (const r of legacyPaidRes.rows as any[]) {
+      if (toClubDateStr(String(r.ended_at || r.started_at)) !== today) continue;
+      const item = ensureStaff(String(r.created_by || "manager"));
+      item.collectionsRecorded += Number(r.cash_paid || 0) + Number(r.upi_paid || 0);
     }
 
     return Array.from(map.values());
@@ -2931,7 +3003,8 @@ export async function getFinancialReport(params: {
       }),
       client.execute({
         sql: `SELECT * FROM expenses
-              WHERE date(expense_date) >= ? AND date(expense_date) <= ?
+              WHERE date(COALESCE(NULLIF(expense_date, ''), created_at), '+330 minutes') >= ?
+                AND date(COALESCE(NULLIF(expense_date, ''), created_at), '+330 minutes') <= ?
               ORDER BY expense_date DESC, created_at DESC`,
         args: [startDate, endDate],
       }),
@@ -2970,8 +3043,13 @@ export async function getFinancialReport(params: {
     let digitalCollected = 0;
     let totalRefunds = 0;
     const collectedBySessionId = new Map<string, number>();
+    const categoryBreakdown: Record<string, { count: number; billed: number; collected: number }> = {
+      Royal: { count: 0, billed: 0, collected: 0 },
+      Snooker: { count: 0, billed: 0, collected: 0 },
+      Pool: { count: 0, billed: 0, collected: 0 },
+    };
 
-    // A. Process recorded payment_transactions in range
+    // A. Process recorded payment_transactions in range (attributed strictly to IST calendar date of recorded_at)
     for (const r of txRes.rows as any[]) {
       const recAt = String(r.recorded_at);
       const dayKey = toClubDateStr(recAt);
@@ -3015,6 +3093,12 @@ export async function getFinancialReport(params: {
         dayRow.refunds += refVal;
         totalRefunds += refVal;
       }
+
+      const txCat = r.table_kind ? String(r.table_kind) : (txType === "cafe" ? "Cafe" : "Snooker");
+      if (!categoryBreakdown[txCat]) {
+        categoryBreakdown[txCat] = { count: 0, billed: 0, collected: 0 };
+      }
+      categoryBreakdown[txCat].collected += amt;
 
       totalRevenue += amt;
       cashCollected += cashAmt;
@@ -3090,6 +3174,12 @@ export async function getFinancialReport(params: {
         digitalCollected += upiAmt;
         collectedBySessionId.set(sess.id, collectedAmt);
 
+        const legCat = sess.table_kind || "Snooker";
+        if (!categoryBreakdown[legCat]) {
+          categoryBreakdown[legCat] = { count: 0, billed: 0, collected: 0 };
+        }
+        categoryBreakdown[legCat].collected += collectedAmt;
+
         transactions.push({
           id: `legacy_${sess.id}`,
           session_id: sess.id,
@@ -3123,14 +3213,8 @@ export async function getFinancialReport(params: {
     }
 
     const sessions = Array.from(sessionsMap.values()).sort(
-      (a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime()
+      (a, b) => parseDbTimestamp(b.started_at).getTime() - parseDbTimestamp(a.started_at).getTime()
     );
-
-    const categoryBreakdown: Record<string, { count: number; billed: number; collected: number }> = {
-      Royal: { count: 0, billed: 0, collected: 0 },
-      Snooker: { count: 0, billed: 0, collected: 0 },
-      Pool: { count: 0, billed: 0, collected: 0 },
-    };
 
     let totalBilled = 0;
     let pendingUdharInRange = 0;
@@ -3153,15 +3237,14 @@ export async function getFinancialReport(params: {
       }
       categoryBreakdown[k].count += 1;
       categoryBreakdown[k].billed += s.amount || 0;
-      categoryBreakdown[k].collected += sessPaid;
     }
 
-    // C. Process expenses in range
+    // C. Process expenses in range (calendar-day in Asia/Kolkata)
     const expenses: Expense[] = [];
     let totalExpenses = 0;
     for (const r of expRes.rows as any[]) {
-      const expDate = String(r.expense_date).slice(0, 10);
-      if (expDate < startDate || expDate > endDate) continue;
+      const expDate = toClubDateStr(String(r.expense_date || r.created_at || ""));
+      if (!expDate || expDate < startDate || expDate > endDate) continue;
       const amt = Number(r.amount || 0);
       totalExpenses += amt;
 
@@ -3193,7 +3276,7 @@ export async function getFinancialReport(params: {
       .sort((a, b) => b.date.localeCompare(a.date));
 
     transactions.sort(
-      (a, b) => new Date(b.recorded_at).getTime() - new Date(a.recorded_at).getTime()
+      (a, b) => parseDbTimestamp(b.recorded_at).getTime() - parseDbTimestamp(a.recorded_at).getTime()
     );
 
     return {

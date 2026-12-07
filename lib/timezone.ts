@@ -19,8 +19,8 @@ const dateFormatter = new Intl.DateTimeFormat("en-CA", {
 
 /**
  * Parses database timestamps safely:
- * - "YYYY-MM-DD" stays as-is (calendar date)
- * - "YYYY-MM-DD HH:MM:SS" (SQLite datetime('now') UTC) is parsed as UTC
+ * - "YYYY-MM-DD" stays as-is (calendar date in Asia/Kolkata)
+ * - "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DD HH:MM:SS.sss" (SQLite UTC) is parsed as UTC
  * - Full ISO strings are parsed directly
  */
 export function parseDbTimestamp(input: string | Date): Date {
@@ -29,10 +29,26 @@ export function parseDbTimestamp(input: string | Date): Date {
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
     return new Date(`${trimmed}T00:00:00+05:30`);
   }
-  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(trimmed)) {
     return new Date(trimmed.replace(" ", "T") + "Z");
   }
   return new Date(trimmed);
+}
+
+/**
+ * Returns exact UTC ISO boundaries for an inclusive Asia/Kolkata calendar-day range
+ * (00:00:00.000 IST on startDate through 23:59:59.999 IST on endDate).
+ */
+export function getClubDayBoundsUtc(startDate: string, endDate: string): {
+  startUtcIso: string;
+  endUtcIso: string;
+} {
+  const start = new Date(`${startDate}T00:00:00.000+05:30`);
+  const end = new Date(`${endDate}T23:59:59.999+05:30`);
+  return {
+    startUtcIso: isNaN(start.getTime()) ? "" : start.toISOString(),
+    endUtcIso: isNaN(end.getTime()) ? "" : end.toISOString(),
+  };
 }
 
 /**
@@ -119,6 +135,16 @@ export function formatClubTime(input: string | Date): string {
     timeZone: CLUB_TIMEZONE,
     hour: "2-digit",
     minute: "2-digit",
+  });
+}
+
+export function formatClubDate(input: string | Date): string {
+  const d = parseDbTimestamp(input);
+  if (isNaN(d.getTime())) return String(input);
+  return d.toLocaleDateString("en-IN", {
+    timeZone: CLUB_TIMEZONE,
+    month: "short",
+    day: "numeric",
   });
 }
 

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useAuth } from "@/lib/auth/AuthContext";
+import { formatClubTime } from "@/lib/timezone";
 import { getStaffAccountability, getLiveSessions } from "@/lib/turso/service";
 import type { StaffStats, SessionRow } from "@/lib/types";
 
@@ -288,7 +289,7 @@ export default function StaffPage() {
                         </span>
                       </div>
                       <div style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)", marginTop: 2 }}>
-                        {new Date(s.started_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                        {formatClubTime(s.started_at)}
                       </div>
                     </td>
 

@@ -304,7 +304,7 @@ export default function ReportsPage() {
       <div className="page-head">
         <div>
           <div className="eyebrow" style={{ marginBottom: 4 }}>
-            <span>Financial Oversight · IST ({report?.timezone || "Asia/Kolkata"})</span>
+            <span>Financial Oversight · Calendar Day 00:00–23:59 IST ({report?.timezone || "Asia/Kolkata"})</span>
           </div>
           <h1>Club Financial Reports</h1>
         </div>
@@ -312,7 +312,19 @@ export default function ReportsPage() {
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <button
             type="button"
-            onClick={() => loadReport(appliedStart, appliedEnd)}
+            onClick={() => {
+              if (preset !== "custom") {
+                const range = getPresetDateRange(preset);
+                setDraftStart(range.startDate);
+                setDraftEnd(range.endDate);
+                setAppliedStart(range.startDate);
+                setAppliedEnd(range.endDate);
+                persistFilterState(preset, range.startDate, range.endDate);
+                loadReport(range.startDate, range.endDate);
+              } else {
+                loadReport(appliedStart, appliedEnd);
+              }
+            }}
             className="btn"
             style={{ height: 32, fontSize: 12, gap: 6 }}
             disabled={loading}

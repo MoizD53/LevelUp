@@ -24,6 +24,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth/AuthContext";
+import { formatClubTime } from "@/lib/timezone";
 import {
   getBusinessKPIs,
   getCategoryTableUsageToday,
@@ -656,7 +657,7 @@ export default function DashboardPage() {
 
                       {/* Start Time */}
                       <td style={{ padding: "11px 16px", fontSize: 12, color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
-                        {new Date(s.started_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                        {formatClubTime(s.started_at)}
                       </td>
 
                       {/* Duration */}
