@@ -33,7 +33,7 @@ import {
   formatCountdown,
   voidOrDeleteSession,
 } from "@/lib/turso/service";
-import { getClubTodayStr, toClubDateStr } from "@/lib/timezone";
+import { getClubBusinessTodayStr, toClubBusinessDateStr } from "@/lib/timezone";
 import type { ClubTable, Product, SessionRow, TablePricing } from "@/lib/types";
 import { FloorTableCard } from "./FloorTableCard";
 import { StartSessionModal } from "./StartSessionModal";
@@ -182,11 +182,11 @@ export function ManagerFloorDashboard() {
     (t) => (t.remaining_seconds ?? 0) <= 300 // <= 5 mins or time up
   );
 
-  // Today's pending Udhar credit (IST)
+  // Today's pending Udhar credit (IST business day)
   const todayPendingUdhar = useMemo(() => {
-    const todayStr = getClubTodayStr();
+    const todayStr = getClubBusinessTodayStr();
     return sessions
-      .filter((s) => toClubDateStr(s.started_at) === todayStr && s.status === "completed" && (s.udhar_amount || (!s.paid && s.amount)))
+      .filter((s) => toClubBusinessDateStr(s.started_at) === todayStr && s.status === "completed" && (s.udhar_amount || (!s.paid && s.amount)))
       .reduce((sum, s) => sum + (s.udhar_amount || (!s.paid ? s.amount : 0)), 0);
   }, [sessions]);
 

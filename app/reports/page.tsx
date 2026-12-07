@@ -20,6 +20,7 @@ import {
   getClubTodayStr,
   formatClubDateTime,
   toClubDateStr,
+  toClubBusinessDateStr,
   type ReportDatePreset,
 } from "@/lib/timezone";
 import type { FinancialReportResult } from "@/lib/types";
@@ -304,7 +305,7 @@ export default function ReportsPage() {
       <div className="page-head">
         <div>
           <div className="eyebrow" style={{ marginBottom: 4 }}>
-            <span>Financial Oversight · Calendar Day 00:00–23:59 IST ({report?.timezone || "Asia/Kolkata"})</span>
+            <span>Financial Oversight · Business Day 08:00 AM–02:59 AM IST (03:00–07:59 AM same day · {report?.timezone || "Asia/Kolkata"})</span>
           </div>
           <h1>Club Financial Reports</h1>
         </div>
@@ -825,6 +826,11 @@ export default function ReportsPage() {
                       <td style={{ padding: "10px 14px", fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--text-secondary)" }}>
                         <div>{toClubDateStr(t.recorded_at)}</div>
                         <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>{formatClubDateTime(t.recorded_at)}</div>
+                        {toClubBusinessDateStr(t.recorded_at) !== toClubDateStr(t.recorded_at) && (
+                          <div style={{ fontSize: 9.5, color: "var(--accent-primary)", marginTop: 2 }}>
+                            Report Day: {toClubBusinessDateStr(t.recorded_at)}
+                          </div>
+                        )}
                       </td>
                       <td style={{ padding: "10px 14px", fontSize: 12.5 }}>
                         <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>{t.customer_name || "Walk-in"}</div>

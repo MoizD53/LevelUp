@@ -17,6 +17,23 @@ const dateFormatter = new Intl.DateTimeFormat("en-CA", {
   day: "2-digit",
 });
 
+const dateTimePartsFormatter = new Intl.DateTimeFormat("en-CA", {
+  timeZone: CLUB_TIMEZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  hourCycle: "h23",
+});
+
+/**
+ * Financial business-day cutoff hour in Asia/Kolkata:
+ * - 00:00:00 to 02:59:59.999 IST -> previous calendar day (completes prior 8:00 AM shift)
+ * - 03:00:00 to 07:59:59.999 IST -> same calendar date
+ * - 08:00:00 to 23:59:59.999 IST -> same calendar date
+ */
+export const CLUB_BUSINESS_DAY_CUTOFF_HOUR = 3;
+
 /**
  * Parses database timestamps safely:
  * - "YYYY-MM-DD" stays as-is (calendar date in Asia/Kolkata)
@@ -52,7 +69,7 @@ export function getClubDayBoundsUtc(startDate: string, endDate: string): {
 }
 
 /**
- * Converts a timestamp or Date to YYYY-MM-DD in the club's configured timezone (Asia/Kolkata).
+ * Converts a timestamp or Date to YYYY-MM-DD calendar date in Asia/Kolkata.
  */
 export function toClubDateStr(input: string | Date): string {
   if (typeof input === "string") {
@@ -64,6 +81,35 @@ export function toClubDateStr(input: string | Date): string {
   }
   if (isNaN(input.getTime())) return "";
   return dateFormatter.format(input);
+}
+
+/**
+ * Converts a timestamp or Date to the financial business-day YYYY-MM-DD in Asia/Kolkata:
+ * - 00:00:00 to 02:59:59.999 IST belongs to the previous calendar day
+ * - 03:00:00 to 23:59:59.999 IST belongs to the same calendar day
+ * - Plain "YYYY-MM-DD" strings remain as-is.
+ */
+export function toClubBusinessDateStr(input: string | Date): string {
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    const d = parseDbTimestamp(trimmed);
+    if (isNaN(d.getTime())) return trimmed.slice(0, 10);
+    input = d;
+  }
+  if (isNaN(input.getTime())) return "";
+
+  const parts = dateTimePartsFormatter.formatToParts(input);
+  const year = parts.find((p) => p.type === "year")?.value;
+  const month = parts.find((p) => p.type === "month")?.value;
+  const day = parts.find((p) => p.type === "day")?.value;
+  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? "0");
+  const calendarStr = `${year}-${month}-${day}`;
+
+  if (hour < CLUB_BUSINESS_DAY_CUTOFF_HOUR) {
+    return addDaysToDateStr(calendarStr, -1);
+  }
+  return calendarStr;
 }
 
 /**
@@ -79,15 +125,23 @@ export function getClubTodayStr(): string {
   return dateFormatter.format(new Date());
 }
 
+export function getClubBusinessTodayStr(): string {
+  return toClubBusinessDateStr(new Date());
+}
+
 export function getClubYesterdayStr(): string {
   return addDaysToDateStr(getClubTodayStr(), -1);
+}
+
+export function getClubBusinessYesterdayStr(): string {
+  return addDaysToDateStr(getClubBusinessTodayStr(), -1);
 }
 
 export function getPresetDateRange(preset: Exclude<ReportDatePreset, "custom">): {
   startDate: string;
   endDate: string;
 } {
-  const today = getClubTodayStr();
+  const today = getClubBusinessTodayStr();
   const [y, m] = today.split("-").map(Number);
 
   switch (preset) {

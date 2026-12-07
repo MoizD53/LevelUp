@@ -28,7 +28,7 @@ import {
   updateExpense,
   deleteExpense,
 } from "@/lib/turso/service";
-import { CLUB_TIMEZONE, getClubTodayStr } from "@/lib/timezone";
+import { CLUB_TIMEZONE, getClubBusinessTodayStr } from "@/lib/timezone";
 import type { Expense, ExpenseCategory } from "@/lib/types";
 
 const CATEGORIES: ExpenseCategory[] = [
@@ -71,7 +71,7 @@ export default function ExpensesPage() {
   const [formTitle, setFormTitle] = useState("");
   const [formCategory, setFormCategory] = useState<ExpenseCategory>("Other");
   const [formAmount, setFormAmount] = useState<string>("");
-  const [formDate, setFormDate] = useState<string>(getClubTodayStr());
+  const [formDate, setFormDate] = useState<string>(getClubBusinessTodayStr());
   const [formMethod, setFormMethod] = useState<Expense["payment_method"]>("cash");
   const [formPaidTo, setFormPaidTo] = useState("");
   const [formNotes, setFormNotes] = useState("");
@@ -107,7 +107,7 @@ export default function ExpensesPage() {
 
   // Filtered Expense Records
   const filteredExpenses = useMemo(() => {
-    const todayStr = getClubTodayStr();
+    const todayStr = getClubBusinessTodayStr();
     const monthStr = todayStr.slice(0, 7);
 
     return expenses.filter((e) => {
@@ -138,7 +138,7 @@ export default function ExpensesPage() {
   }, [expenses, activeTab, categoryFilter, dateFilter, searchQuery]);
 
   // Aggregate Calculations
-  const todayStr = getClubTodayStr();
+  const todayStr = getClubBusinessTodayStr();
   const currentMonthPrefix = todayStr.slice(0, 7);
 
   const todayTotal = useMemo(() => {
@@ -170,7 +170,7 @@ export default function ExpensesPage() {
     setFormTitle("");
     setFormCategory("Other");
     setFormAmount("");
-    setFormDate(getClubTodayStr());
+    setFormDate(getClubBusinessTodayStr());
     setFormMethod("cash");
     setFormPaidTo("");
     setFormNotes("");
