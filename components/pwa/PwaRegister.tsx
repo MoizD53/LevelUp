@@ -38,7 +38,11 @@ export function PwaRegister() {
 
     if ("Notification" in window) {
       if (Notification.permission === "granted") {
-        syncOwnerPushSubscription();
+        syncOwnerPushSubscription().then((res) => {
+          window.dispatchEvent(
+            new CustomEvent("levelup_push_sync_status", { detail: res })
+          );
+        });
         setShowNotifBanner(false);
       } else if (Notification.permission === "default") {
         const hasDismissed = sessionStorage.getItem("levelup_notif_dismissed");
@@ -62,6 +66,11 @@ export function PwaRegister() {
     if (!("Notification" in window) || !isOwner) return;
     try {
       const { permission, subscribed, error } = await requestAndSubscribeOwnerPush();
+      window.dispatchEvent(
+        new CustomEvent("levelup_push_sync_status", {
+          detail: { subscribed, error },
+        })
+      );
       window.dispatchEvent(new CustomEvent("levelup_owner_notifications_updated"));
       if (permission === "granted" && subscribed && "serviceWorker" in navigator) {
         const reg = await navigator.serviceWorker.ready;

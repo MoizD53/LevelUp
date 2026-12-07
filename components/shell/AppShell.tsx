@@ -85,9 +85,21 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const refreshPushState = useCallback(async () => {
     setPushPerm(getNotificationPermissionState());
-    const active = await getActivePushSubscriptionState();
-    setPushSubscribed(active);
-  }, []);
+    if (!isOwner) {
+      setPushSubscribed(false);
+      return null;
+    }
+    const state = await getActivePushSubscriptionState();
+    const isVerifiedActive = Boolean(state.active && state.dbVerified);
+    setPushSubscribed(isVerifiedActive);
+    if (!isVerifiedActive && state.error) {
+      setPushFeedback(null);
+      setPushError(state.error);
+    } else if (isVerifiedActive) {
+      setPushError(null);
+    }
+    return state;
+  }, [isOwner]);
 
   const loadOwnerNotifs = useCallback(async () => {
     if (!isOwner) return;
@@ -151,13 +163,26 @@ export function AppShell({ children }: { children: ReactNode }) {
     setPushError(null);
     setPushFeedback(null);
     const res = await requestAndSubscribeOwnerPush();
-    await refreshPushState();
+
+    if (!res.subscribed) {
+      setPushPerm(getNotificationPermissionState());
+      setPushSubscribed(false);
+      setPushBusy(false);
+      setPushError(res.error || "Failed to save push subscription to database.");
+      return;
+    }
+
+    const verifiedState = await refreshPushState();
     setPushBusy(false);
 
-    if (res.subscribed) {
-      setPushFeedback("Push notifications active on this browser.");
+    if (verifiedState?.active && verifiedState?.dbVerified) {
+      setPushFeedback("Push notifications verified and active on this browser.");
     } else {
-      setPushError(res.error || "Failed to enable push notifications.");
+      setPushSubscribed(false);
+      setPushError(
+        verifiedState?.error ||
+          "Browser subscribed locally, but server database verification failed."
+      );
     }
   };
 

@@ -209,14 +209,14 @@ export async function syncOwnerPushSubscription(): Promise<{
     });
 
     const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.success) {
+    if (!res.ok || !data?.success || data?.verified !== true) {
       return {
         subscribed: false,
         error:
           data?.error ||
           (res.status === 401 || res.status === 403
             ? "Owner authorization required. Sign out and sign back in as Owner."
-            : `Failed to save push subscription (HTTP ${res.status}).`),
+            : `Failed to save and verify push subscription in database (HTTP ${res.status}).`),
       };
     }
 
@@ -327,15 +327,98 @@ export async function unsubscribeOwnerPush(): Promise<{
   }
 }
 
-export async function getActivePushSubscriptionState(): Promise<boolean> {
-  if (!isPushSupported() || Notification.permission !== "granted") return false;
+export interface ActivePushState {
+  active: boolean;
+  browserSubscribed: boolean;
+  dbVerified: boolean;
+  error?: string;
+}
+
+/**
+ * Verifies BOTH local browser PushManager subscription AND persisted active state in Turso.
+ * If Chrome holds a local subscription that is missing from Turso, attempts to synchronize it
+ * with the authenticated Owner session and surfaces any failure.
+ */
+export async function getActivePushSubscriptionState(): Promise<ActivePushState> {
+  const diag = checkPushSupportDiagnostics();
+  if (!diag.supported) {
+    return { active: false, browserSubscribed: false, dbVerified: false, error: diag.error };
+  }
+  if (Notification.permission !== "granted") {
+    return { active: false, browserSubscribed: false, dbVerified: false };
+  }
+
   try {
     const reg = await navigator.serviceWorker.getRegistration("/");
-    if (!reg || !reg.pushManager) return false;
+    if (!reg || !reg.pushManager) {
+      return { active: false, browserSubscribed: false, dbVerified: false };
+    }
     const sub = await reg.pushManager.getSubscription();
-    return Boolean(sub);
-  } catch {
-    return false;
+    if (!sub) {
+      return { active: false, browserSubscribed: false, dbVerified: false };
+    }
+
+    // Verify local browser subscription uses the current server VAPID key
+    const { keyBytes } = await fetchValidatedServerVapidKey();
+    if (sub.options?.applicationServerKey) {
+      const existingKey = new Uint8Array(sub.options.applicationServerKey);
+      if (!uint8ArraysEqual(existingKey, keyBytes)) {
+        await sub.unsubscribe().catch(() => {});
+        return {
+          active: false,
+          browserSubscribed: false,
+          dbVerified: false,
+          error: "Stale browser push subscription cleared. Click Enable Push to re-subscribe.",
+        };
+      }
+    }
+
+    const statusRes = await fetch("/api/push/status", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      cache: "no-store",
+      body: JSON.stringify({ endpoint: sub.endpoint }),
+    });
+    const statusData = await statusRes.json().catch(() => ({}));
+
+    if (!statusRes.ok) {
+      return {
+        active: false,
+        browserSubscribed: true,
+        dbVerified: false,
+        error:
+          statusData?.error ||
+          (statusRes.status === 401 || statusRes.status === 403
+            ? "Owner authorization required. Sign out and sign back in as Owner."
+            : `Failed to verify push subscription status (HTTP ${statusRes.status}).`),
+      };
+    }
+
+    if (statusData?.activeInDb === true) {
+      return { active: true, browserSubscribed: true, dbVerified: true };
+    }
+
+    // Chrome has a local subscription, but Turso has no active record -> sync it now
+    const syncRes = await syncOwnerPushSubscription();
+    if (syncRes.subscribed) {
+      return { active: true, browserSubscribed: true, dbVerified: true };
+    }
+
+    return {
+      active: false,
+      browserSubscribed: true,
+      dbVerified: false,
+      error:
+        syncRes.error ||
+        "Browser subscription exists locally but is not saved in the database.",
+    };
+  } catch (err: any) {
+    return {
+      active: false,
+      browserSubscribed: false,
+      dbVerified: false,
+      error: err?.message || "Failed to verify Web Push subscription state.",
+    };
   }
 }
 

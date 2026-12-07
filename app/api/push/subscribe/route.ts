@@ -44,7 +44,7 @@ export async function POST(req: Request) {
       userAgent: req.headers.get("user-agent") || undefined,
     });
 
-    return NextResponse.json({ success: true, id: res.id });
+    return NextResponse.json({ success: true, id: res.id, verified: res.verified });
   } catch (err) {
     if (err instanceof VapidConfigError) {
       return NextResponse.json(
@@ -52,9 +52,9 @@ export async function POST(req: Request) {
         { status: 500 }
       );
     }
-    console.error("Push subscribe error:", err);
+    console.error("Push subscribe error:", err instanceof Error ? err.message : "Database error");
     return NextResponse.json(
-      { success: false, error: "Failed to save push subscription." },
+      { success: false, error: "Failed to persist push subscription in database." },
       { status: 500 }
     );
   }

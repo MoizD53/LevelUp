@@ -528,7 +528,7 @@ export async function upsertOwnerPushSubscription(
     userAgent?: string;
   },
   client?: Client
-): Promise<{ id: string }> {
+): Promise<{ id: string; verified: boolean }> {
   const db = await ensureNotificationSchema(client);
   const id = `sub_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
@@ -553,7 +553,29 @@ export async function upsertOwnerPushSubscription(
     ],
   });
 
-  return { id };
+  // Read-back confirmation: DB is the source of truth
+  const verify = await db.execute({
+    sql: "SELECT id FROM push_subscriptions WHERE endpoint = ? AND is_active = 1 LIMIT 1",
+    args: [params.endpoint],
+  });
+
+  if (verify.rows.length === 0) {
+    throw new Error("Push subscription persistence could not be verified in database.");
+  }
+
+  return { id: String(verify.rows[0].id), verified: true };
+}
+
+export async function isOwnerPushSubscriptionActive(
+  endpoint: string,
+  client?: Client
+): Promise<boolean> {
+  const db = await ensureNotificationSchema(client);
+  const res = await db.execute({
+    sql: "SELECT id FROM push_subscriptions WHERE endpoint = ? AND is_active = 1 LIMIT 1",
+    args: [endpoint],
+  });
+  return res.rows.length > 0;
 }
 
 export async function deactivateOwnerPushSubscription(
