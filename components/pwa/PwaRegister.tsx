@@ -61,9 +61,9 @@ export function PwaRegister() {
     setShowNotifBanner(false);
     if (!("Notification" in window) || !isOwner) return;
     try {
-      const { permission } = await requestAndSubscribeOwnerPush();
+      const { permission, subscribed, error } = await requestAndSubscribeOwnerPush();
       window.dispatchEvent(new CustomEvent("levelup_owner_notifications_updated"));
-      if (permission === "granted" && "serviceWorker" in navigator) {
+      if (permission === "granted" && subscribed && "serviceWorker" in navigator) {
         const reg = await navigator.serviceWorker.ready;
         reg.showNotification("Level Up Owner Alerts Active", {
           body: "You will receive instant alerts whenever a game starts, even when the dashboard is closed.",
@@ -71,6 +71,8 @@ export function PwaRegister() {
           badge: "/icon.svg",
           tag: "levelup-welcome",
         });
+      } else if (error) {
+        console.warn("Owner push subscription failed:", error);
       }
     } catch (err) {
       console.debug("Notification permission error:", err);

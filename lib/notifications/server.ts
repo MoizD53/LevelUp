@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import * as webpush from "web-push";
 import type { Client } from "@libsql/client";
 import { getTursoClient } from "@/lib/turso/client";
@@ -69,73 +70,71 @@ export interface VapidConfig {
   subject: string;
 }
 
-let cachedVapid: VapidConfig | null = null;
+export class VapidConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VapidConfigError";
+  }
+}
 
-export async function getVapidConfig(client?: Client): Promise<VapidConfig> {
-  const envPublic =
-    process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || process.env.VAPID_PUBLIC_KEY;
-  const envPrivate = process.env.VAPID_PRIVATE_KEY;
-  const envSubject = process.env.VAPID_SUBJECT || "mailto:owner@levelupclub.in";
+/**
+ * Reads and strictly validates VAPID configuration exclusively from environment variables.
+ * Never generates, caches across fallbacks, or reads VAPID keys from the database.
+ */
+export function getVapidConfig(): VapidConfig {
+  const publicKey = (process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "").trim();
+  const privateKey = (process.env.VAPID_PRIVATE_KEY || "").trim();
+  const subject = (process.env.VAPID_SUBJECT || "").trim();
 
-  if (envPublic && envPrivate) {
-    return {
-      publicKey: envPublic,
-      privateKey: envPrivate,
-      subject: envSubject,
-    };
+  const missing: string[] = [];
+  if (!publicKey) missing.push("NEXT_PUBLIC_VAPID_PUBLIC_KEY");
+  if (!privateKey) missing.push("VAPID_PRIVATE_KEY");
+  if (!subject) missing.push("VAPID_SUBJECT");
+
+  if (missing.length > 0) {
+    throw new VapidConfigError(
+      `Web Push is not configured on the server. Missing environment variable(s): ${missing.join(", ")}.`
+    );
   }
 
-  if (cachedVapid && !client) {
-    return cachedVapid;
+  if (!subject.startsWith("mailto:") && !subject.startsWith("https://")) {
+    throw new VapidConfigError(
+      "Invalid VAPID_SUBJECT environment variable: must start with 'mailto:' or 'https://'."
+    );
   }
 
-  const db = await ensureNotificationSchema(client);
-  const res = await db.execute({
-    sql: "SELECT key, value FROM server_config WHERE key IN ('vapid_public_key', 'vapid_private_key')",
-    args: [],
-  });
+  const pubBuf = Buffer.from(publicKey, "base64url");
+  const privBuf = Buffer.from(privateKey, "base64url");
 
-  const map = new Map<string, string>();
-  for (const row of res.rows as any[]) {
-    map.set(String(row.key), String(row.value));
+  if (pubBuf.length !== 65 || pubBuf[0] !== 0x04) {
+    throw new VapidConfigError(
+      "Invalid NEXT_PUBLIC_VAPID_PUBLIC_KEY: expected 65-byte uncompressed P-256 public key."
+    );
+  }
+  if (privBuf.length !== 32) {
+    throw new VapidConfigError(
+      "Invalid VAPID_PRIVATE_KEY: expected 32-byte P-256 private key."
+    );
   }
 
-  if (map.has("vapid_public_key") && map.has("vapid_private_key")) {
-    const cfg = {
-      publicKey: map.get("vapid_public_key")!,
-      privateKey: map.get("vapid_private_key")!,
-      subject: envSubject,
-    };
-    if (!client) cachedVapid = cfg;
-    return cfg;
+  try {
+    const ecdh = crypto.createECDH("prime256v1");
+    ecdh.setPrivateKey(privBuf);
+    const derivedPub = ecdh.getPublicKey(undefined, "uncompressed");
+    if (!crypto.timingSafeEqual(derivedPub, pubBuf)) {
+      throw new VapidConfigError(
+        "VAPID key mismatch: NEXT_PUBLIC_VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY do not belong to the same key pair."
+      );
+    }
+    webpush.setVapidDetails(subject, publicKey, privateKey);
+  } catch (err) {
+    if (err instanceof VapidConfigError) throw err;
+    throw new VapidConfigError(
+      `Invalid VAPID configuration: ${err instanceof Error ? err.message : String(err)}`
+    );
   }
 
-  const generated = webpush.generateVAPIDKeys();
-  await db.execute({
-    sql: "INSERT OR IGNORE INTO server_config (key, value) VALUES ('vapid_public_key', ?)",
-    args: [generated.publicKey],
-  });
-  await db.execute({
-    sql: "INSERT OR IGNORE INTO server_config (key, value) VALUES ('vapid_private_key', ?)",
-    args: [generated.privateKey],
-  });
-
-  const verify = await db.execute({
-    sql: "SELECT key, value FROM server_config WHERE key IN ('vapid_public_key', 'vapid_private_key')",
-    args: [],
-  });
-  const finalMap = new Map<string, string>();
-  for (const row of verify.rows as any[]) {
-    finalMap.set(String(row.key), String(row.value));
-  }
-
-  const cfg = {
-    publicKey: finalMap.get("vapid_public_key") || generated.publicKey,
-    privateKey: finalMap.get("vapid_private_key") || generated.privateKey,
-    subject: envSubject,
-  };
-  if (!client) cachedVapid = cfg;
-  return cfg;
+  return { publicKey, privateKey, subject };
 }
 
 export interface SessionStartNotificationInput {
@@ -228,8 +227,21 @@ export async function persistAndPushSessionStartNotification(
     });
 
     if (subsRes.rows.length > 0) {
-      const vapid = await getVapidConfig(db);
-      webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
+      try {
+        getVapidConfig();
+      } catch (cfgErr) {
+        console.error(
+          "Web Push aborted due to VAPID configuration error:",
+          cfgErr instanceof Error ? cfgErr.message : String(cfgErr)
+        );
+        return {
+          created: true,
+          duplicate: false,
+          notificationId: id,
+          pushSent: 0,
+          pushFailed: subsRes.rows.length,
+        };
+      }
 
       const payload = JSON.stringify({
         notificationId: id,

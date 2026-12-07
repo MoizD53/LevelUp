@@ -2,19 +2,27 @@ import { NextResponse } from "next/server";
 import { requireOwnerSession } from "@/lib/auth/server";
 import {
   deactivateOwnerPushSubscription,
+  getVapidConfig,
   upsertOwnerPushSubscription,
+  VapidConfigError,
 } from "@/lib/notifications/server";
 
 export async function POST(req: Request) {
   const owner = await requireOwnerSession(req);
   if (!owner) {
     return NextResponse.json(
-      { success: false, error: "Unauthorized: Only authorized Owner accounts can subscribe to Owner push alerts." },
+      {
+        success: false,
+        error: "Unauthorized: Only authorized Owner accounts can subscribe to Owner push alerts.",
+      },
       { status: 403 }
     );
   }
 
   try {
+    // Ensure server VAPID keys are strictly configured and valid before accepting subscriptions
+    getVapidConfig();
+
     const body = await req.json();
     const sub = body?.subscription || body;
     const endpoint = String(sub?.endpoint || "").trim();
@@ -23,7 +31,7 @@ export async function POST(req: Request) {
 
     if (!endpoint || !p256dh || !auth) {
       return NextResponse.json(
-        { success: false, error: "Invalid Web Push subscription payload." },
+        { success: false, error: "Invalid Web Push subscription payload (missing endpoint or keys)." },
         { status: 400 }
       );
     }
@@ -38,6 +46,12 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ success: true, id: res.id });
   } catch (err) {
+    if (err instanceof VapidConfigError) {
+      return NextResponse.json(
+        { success: false, error: err.message },
+        { status: 500 }
+      );
+    }
     console.error("Push subscribe error:", err);
     return NextResponse.json(
       { success: false, error: "Failed to save push subscription." },

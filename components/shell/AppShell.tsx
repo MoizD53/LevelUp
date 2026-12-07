@@ -30,9 +30,9 @@ import { useAuth } from "@/lib/auth/AuthContext";
 import { TerminalAuth } from "@/components/auth/TerminalAuth";
 import { formatClubDateTime } from "@/lib/timezone";
 import {
+  checkPushSupportDiagnostics,
   getActivePushSubscriptionState,
   getNotificationPermissionState,
-  isPushSupported,
   requestAndSubscribeOwnerPush,
   unsubscribeOwnerPush,
   type PushPermissionState,
@@ -78,6 +78,8 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [pushPerm, setPushPerm] = useState<PushPermissionState>("default");
   const [pushSubscribed, setPushSubscribed] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
+  const [pushError, setPushError] = useState<string | null>(null);
+  const [pushFeedback, setPushFeedback] = useState<string | null>(null);
   const path = usePathname();
   const router = useRouter();
 
@@ -122,27 +124,53 @@ export function AppShell({ children }: { children: ReactNode }) {
       loadOwnerNotifs();
       refreshPushState();
     };
+    const handlePushSyncStatus = (e: Event) => {
+      const detail = (e as CustomEvent<{ subscribed: boolean; error?: string }>).detail;
+      if (detail) {
+        setPushSubscribed(detail.subscribed);
+        if (!detail.subscribed && detail.error) {
+          setPushError(detail.error);
+        } else if (detail.subscribed) {
+          setPushError(null);
+        }
+      }
+    };
 
     window.addEventListener("levelup_owner_notifications_data", handleData);
     window.addEventListener("levelup_owner_notifications_updated", handleRefresh);
+    window.addEventListener("levelup_push_sync_status", handlePushSyncStatus);
     return () => {
       window.removeEventListener("levelup_owner_notifications_data", handleData);
       window.removeEventListener("levelup_owner_notifications_updated", handleRefresh);
+      window.removeEventListener("levelup_push_sync_status", handlePushSyncStatus);
     };
   }, [isOwner, loadOwnerNotifs, refreshPushState]);
 
   const handleEnablePush = async () => {
     setPushBusy(true);
-    await requestAndSubscribeOwnerPush();
+    setPushError(null);
+    setPushFeedback(null);
+    const res = await requestAndSubscribeOwnerPush();
     await refreshPushState();
     setPushBusy(false);
+
+    if (res.subscribed) {
+      setPushFeedback("Push notifications active on this browser.");
+    } else {
+      setPushError(res.error || "Failed to enable push notifications.");
+    }
   };
 
   const handleDisablePush = async () => {
     setPushBusy(true);
-    await unsubscribeOwnerPush();
+    setPushError(null);
+    setPushFeedback(null);
+    const res = await unsubscribeOwnerPush();
     await refreshPushState();
     setPushBusy(false);
+    if (!res.success && res.error) {
+      setPushError(res.error);
+    }
   };
 
   const handleMarkRead = async (ids?: string[], all = false) => {
@@ -537,9 +565,8 @@ export function AppShell({ children }: { children: ReactNode }) {
                       <div
                         style={{
                           display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
+                          flexDirection: "column",
+                          gap: 6,
                           padding: "8px 10px",
                           borderRadius: "var(--r-xs)",
                           background: "var(--bg-surface-inset)",
@@ -548,43 +575,55 @@ export function AppShell({ children }: { children: ReactNode }) {
                           fontSize: 11,
                         }}
                       >
-                        {!isPushSupported() ? (
-                          <span style={{ color: "var(--text-muted)" }}>
-                            Browser push unavailable (in-app ledger active)
-                          </span>
-                        ) : pushPerm === "denied" ? (
-                          <span style={{ color: "var(--amber)" }}>
-                            Browser notifications blocked — enable in site settings
-                          </span>
-                        ) : pushPerm === "granted" && pushSubscribed ? (
-                          <>
-                            <span style={{ color: "var(--accent-primary)", fontWeight: 600 }}>
-                              ● Background Push Active
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          {!checkPushSupportDiagnostics().supported ? (
+                            <span style={{ color: "var(--amber)" }}>
+                              {checkPushSupportDiagnostics().error}
                             </span>
-                            <button
-                              type="button"
-                              disabled={pushBusy}
-                              onClick={handleDisablePush}
-                              style={{ all: "unset", fontSize: 10.5, color: "var(--text-muted)", cursor: "pointer", textDecoration: "underline" }}
-                            >
-                              Disable
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <span style={{ color: "var(--text-secondary)" }}>
-                              Receive alerts when closed
+                          ) : pushPerm === "denied" ? (
+                            <span style={{ color: "var(--amber)" }}>
+                              Browser notifications blocked — enable in site settings
                             </span>
-                            <button
-                              type="button"
-                              disabled={pushBusy}
-                              onClick={handleEnablePush}
-                              className="btn btn-primary"
-                              style={{ height: 24, padding: "0 8px", fontSize: 10.5, fontWeight: 700 }}
-                            >
-                              {pushBusy ? "Enabling..." : "Enable Push"}
-                            </button>
-                          </>
+                          ) : pushPerm === "granted" && pushSubscribed ? (
+                            <>
+                              <span style={{ color: "var(--accent-primary)", fontWeight: 600 }}>
+                                ● Background Push Active
+                              </span>
+                              <button
+                                type="button"
+                                disabled={pushBusy}
+                                onClick={handleDisablePush}
+                                style={{ all: "unset", fontSize: 10.5, color: "var(--text-muted)", cursor: "pointer", textDecoration: "underline" }}
+                              >
+                                Disable
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <span style={{ color: "var(--text-secondary)" }}>
+                                Receive alerts when closed
+                              </span>
+                              <button
+                                type="button"
+                                disabled={pushBusy}
+                                onClick={handleEnablePush}
+                                className="btn btn-primary"
+                                style={{ height: 24, padding: "0 8px", fontSize: 10.5, fontWeight: 700 }}
+                              >
+                                {pushBusy ? "Enabling..." : "Enable Push"}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                        {pushError && (
+                          <div style={{ color: "var(--danger)", fontSize: 10.5, lineHeight: 1.35 }} role="alert">
+                            {pushError}
+                          </div>
+                        )}
+                        {pushFeedback && !pushError && (
+                          <div style={{ color: "var(--accent-primary)", fontSize: 10.5, lineHeight: 1.35 }}>
+                            {pushFeedback}
+                          </div>
                         )}
                       </div>
 

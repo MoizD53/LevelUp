@@ -124,7 +124,9 @@ export function NotificationListener() {
     initialOwnerSyncDoneRef.current = false;
 
     if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
-      syncOwnerPushSubscription();
+      syncOwnerPushSubscription().then((res) => {
+        window.dispatchEvent(new CustomEvent("levelup_push_sync_status", { detail: res }));
+      });
     }
 
     const fetchOwnerNotifications = async () => {
